@@ -520,6 +520,25 @@ class TestIntersectionLabels:
         ax, _ = self._labels()
         assert all(0 <= t.get_position()[1] <= 1 for t in ax.texts)
 
+    @pytest.mark.parametrize("where", ['top', 'middle'])
+    def test_labels_of_close_boundaries_go_to_further_rows_and_do_not_overlap(self, where):
+        import matplotlib.pyplot as plt
+        boundaries = [-1.554, -1.242, -1.149, -1.141, -0.116, 0.212, 0.312]  # two of them 0.008 eV apart
+        dpd = DefectPhaseDiagram('Nb', [-2.1, 0.9], 0.0, 0.0, 0)
+        dpd.add_phase('clean', 0, 238, 0.0, 70.0, e_pure=0.0)
+        for n in range(1, len(boundaries) + 1):  # E_n - E_(n-1) = the boundary between them
+            dpd.add_phase(f'n={n}', n, 238, float(np.sum(boundaries[:n])), 70.0, e_pure=0.0)
+        fig, ax = dpd.plot_at_temperature(0, figsize=(10, 5), intersection_labels=where)
+        assert len(ax.texts) == len(boundaries)
+        extents = [t.get_window_extent() for t in ax.texts]
+        assert not any(a.overlaps(b) for i, a in enumerate(extents) for b in extents[i + 1:])
+        rows = [t.get_position()[1] for t in ax.texts]
+        start = 0.98 if where == 'top' else 0.5
+        assert any(r != pytest.approx(start) for r in rows[1:4])        # one of the close ones moved off the first row
+        assert [rows[0], rows[4]] == pytest.approx([start, start])     # labels with room around them stay
+        assert all(0 <= r <= 1 for r in rows)
+        plt.close(fig)
+
     def test_a_wrong_position_is_rejected(self):
         dpd = _diagram_with_two_boundaries()
         with pytest.raises(ValueError, match="intersection_labels"):

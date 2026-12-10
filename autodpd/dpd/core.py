@@ -10,6 +10,30 @@ import warnings
 # where the phase boundary labels go: height in axes fraction and vertical alignment
 _LABEL_PLACEMENT = {'top': (0.98, 'top'), 'middle': (0.5, 'center'), None: None}
 
+_LABEL_GAP = 4  # [pixels] between boundary labels that would otherwise touch
+
+
+def _stagger(ax, texts, placement):
+    """Moves the phase boundary labels `texts` (left to right, rotated by 90 degrees) to further rows
+    where they would overlap a label on their left: down from the top, or alternately below and above
+    the middle. A label goes to the first row where it is clear of the labels already there; if no row
+    within the axes is clear, to the row whose last label ends furthest to the left."""
+    extents = [t.get_window_extent() for t in texts]
+    step = (max(e.height for e in extents) + _LABEL_GAP) / ax.bbox.height  # one row, in axes fraction
+    start = _LABEL_PLACEMENT[placement][0]
+    if placement == 'top':
+        offsets = [-k for k in range(int((start - 0.02) / step) + 1)]
+    else:
+        reach = int((0.5 - 0.02 - 0.5 * step) / step)
+        offsets = [0] + [o for k in range(1, reach + 1) for o in (-k, k)]
+    right_edge = [-np.inf] * len(offsets)  # where the last label of each row ends [pixels]
+    for text, extent in zip(texts, extents):
+        clear = [r for r in range(len(offsets)) if extent.x0 > right_edge[r] + _LABEL_GAP]
+        row = clear[0] if clear else int(np.argmin(right_edge))
+        right_edge[row] = extent.x1
+        text.set_y(start + offsets[row] * step)
+
+
 _DEFAULT_RANGE_WIDTH = 2.0  # [eV] width of the automatic range while no phase boundary exists
 
 
@@ -766,6 +790,7 @@ class DefectPhaseDiagram:
                 )
 
         # Stable phases — filled stability windows drawn on top
+        boundary_labels = []
         for i, (p_idx, mu_s, mu_e) in enumerate(windows):
             y_s = self._unit_scale * self._energy_at(energies_at_t, p_idx, mu_s)
             y_e = self._unit_scale * self._energy_at(energies_at_t, p_idx, mu_e)
@@ -781,7 +806,7 @@ class DefectPhaseDiagram:
                 ax.axvline(mu_s, color='k', ls='--', lw=1.25, alpha=0.7)
                 if intersection_labels is not None:
                     y_axes, v_align = _LABEL_PLACEMENT[intersection_labels]
-                    ax.text(
+                    boundary_labels.append(ax.text(
                         mu_s - 0.008 * x_range,
                         y_axes,
                         r'$\mu=${:.3f}'.format(mu_s),
@@ -792,7 +817,7 @@ class DefectPhaseDiagram:
                         va=v_align,
                         bbox=dict(facecolor='white', edgecolor='none',
                                   alpha=0.7, pad=1.5),
-                    )
+                    ))
 
         ax.set_xlabel(self.xlabel, fontsize=fontsize)
         ax.set_ylabel(self.ylabel, fontsize=fontsize, labelpad=-5)
@@ -808,6 +833,8 @@ class DefectPhaseDiagram:
                       bbox_to_anchor=(1, 1))
 
         fig.tight_layout()
+        if boundary_labels:
+            _stagger(ax, boundary_labels, intersection_labels)
         return fig, ax
 
     # ------------------------------------------------------------------
