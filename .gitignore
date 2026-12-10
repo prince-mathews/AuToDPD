@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+!examples/*.ipynb
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Run artifacts (logs, checkpoints, results, DPD plots from actual searches)
+*.log
+*_checkpoint.pkl
+*_combinations_data.pkl.gz
+*_DPD_upto_n*.png
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

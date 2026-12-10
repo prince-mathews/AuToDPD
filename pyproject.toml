@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autodpd"
+dynamic = ["version"]
+description = "Automated Toolkit for Defect Phase Diagrams"
+readme = "README.md"
+license = { file = "LICENSE" }
+# lammpsparser>=0.1.2 needs Python 3.11+
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.9",
+    "pandas>=1.5",
+    "matplotlib>=3.5",
+    "seaborn>=0.12",
+    "tqdm>=4.65",
+    "ipython>=8.0",
+    "ase>=3.22",
+    "pyiron_base>=0.15.20",
+    "executorlib>=1.0",
+    "lammpsparser>=0.1.2",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+# vasp_file_interface_function (vaspparser.compatibility) arrives in the first release after 0.1.2
+dft = ["vaspparser>0.1.2"]
+
+[tool.setuptools.dynamic]
+version = { attr = "autodpd.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["autodpd*"]
