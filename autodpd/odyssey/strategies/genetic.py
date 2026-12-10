@@ -8,8 +8,8 @@ site (the same step beam search takes), topped up with random configurations if 
 Every later generation breeds `population_size - elite` new configurations from the best
 `population_size` evaluated so far in the round (tournament selection), by crossover of two parents
 or by mutation of one. A configuration is never calculated twice: children already evaluated in
-the round are discarded. Everything goes through the mirror-symmetry canonicalization, so
-mirror-equivalent children count as one.
+the round are discarded. Every configuration is reduced to its canonical form under the symmetry
+operations of the defect, so children related by one of them count as one.
 
 Each batch draws from its own random generator, seeded by (seed, n_solute, batch index), so a run is
 reproducible and an interrupted round resumes on exactly the same course.

@@ -122,7 +122,8 @@ def describe_symmetry(geometry, interface, n_sites):
     info = geometry["interfaces"][str(interface)]
     twin = info["twin_operation"]
     lines.append(f"Interface {interface}: twin operation {twin}" if twin else
-                 f"Interface {interface}: no twin operation (asymmetric): mirror images are calculated separately")
+                 f"Interface {interface}: no twin operation (asymmetric): a configuration and its image on the "
+                 f"other side are calculated separately")
     others = [op["name"] for op in info["operations"] if not op["swaps_sides"]]
     if others:
         lines.append(f"  and {len(others)} operation(s) that keep the sides: {'; '.join(others)}")
