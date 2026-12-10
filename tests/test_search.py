@@ -399,7 +399,7 @@ def test_resuming_shows_only_the_last_completed_diagram_and_saves_no_images(tmp_
 
     assert list(tmp_path.glob("*_DPD_upto_n*.png")) == []  # earlier runs already saved them
     assert resumed.dpd.plots == 1  # one diagram shown, with both completed phases in it
-    assert resumed.dpd.phases == ["n_solute=1", "n_solute=2"]
+    assert resumed.dpd.phases == ["n=1", "n=2"]
 
 
 def test_resuming_with_the_diagram_of_the_first_run_adds_no_duplicate_phases(tmp_path, monkeypatch):
@@ -415,13 +415,13 @@ def test_resuming_with_the_diagram_of_the_first_run_adds_no_duplicate_phases(tmp
     first = _make_search(tmp_path, runner, stop_after_n_positive_mu_star=99, n_solute_max=2)
     first.dpd = dpd
     first.run()
-    assert [p["label"] for p in dpd.phases] == ["clean defect", "n_solute=1", "n_solute=2"]
+    assert [p["label"] for p in dpd.phases] == ["clean defect", "n=1", "n=2"]
 
     resumed = _make_search(tmp_path, runner, stop_after_n_positive_mu_star=99, n_solute_max=3)
     resumed.dpd = dpd
     with pytest.warns(UserWarning, match="already exists"):
         resumed.resume_or_init()
-    assert [p["label"] for p in dpd.phases] == ["clean defect", "n_solute=1", "n_solute=2"]
+    assert [p["label"] for p in dpd.phases] == ["clean defect", "n=1", "n=2"]
 
 
 def test_a_resumed_beam_search_has_the_same_site_statistics_as_one_run_straight_through(tmp_path, monkeypatch):

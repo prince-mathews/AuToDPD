@@ -221,6 +221,20 @@ class TestPlotAtTemperature:
         assert dpd._energies is not None
         plt.close(fig)
 
+    def test_the_legend_gives_the_solute_excess_per_nm2(self, base_dpd):
+        import matplotlib.pyplot as plt
+        fig, ax = base_dpd.plot_at_temperature(300)  # 1 and 2 solute atoms on 120 A^2 = 1.2 nm^2
+        texts = sorted(t.get_text() for t in ax.get_legend().get_texts())
+        assert texts == ["Phase A, $\\Gamma$ = 0.83 nm$^{-2}$", "Phase B, $\\Gamma$ = 1.67 nm$^{-2}$"]
+        assert sorted(ax.get_legend_handles_labels()[1]) == ["Phase A", "Phase B"]  # the phase labels stay
+        plt.close(fig)
+
+    def test_the_solute_excess_can_be_left_out_of_the_legend(self, base_dpd):
+        import matplotlib.pyplot as plt
+        fig, ax = base_dpd.plot_at_temperature(300, solute_excess=False)
+        assert sorted(t.get_text() for t in ax.get_legend().get_texts()) == ["Phase A", "Phase B"]
+        plt.close(fig)
+
 
 class TestEffectiveChemicalPotential:
     def test_uses_clean_defect_as_reference_not_zero(self):

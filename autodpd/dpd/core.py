@@ -642,6 +642,7 @@ class DefectPhaseDiagram:
         plot_intersections=True,
         legend=True,
         intersection_labels='top',
+        solute_excess=True,
     ):
         """
         Plot the defect phase diagram at a single temperature.
@@ -689,6 +690,10 @@ class DefectPhaseDiagram:
             plot next to each boundary line: at the ``'top'`` (default) or the
             ``'middle'`` of the axes. ``None`` leaves the labels out and keeps
             the lines. Only used with ``plot_intersections=True``.
+        solute_excess : bool, optional
+            Whether the legend gives each phase's solute excess next to its
+            label: Γ = n_solute / area, in solute atoms per nm² of the defect
+            interface. Default is ``True``. Only used with ``legend=True``.
 
         Returns
         -------
@@ -796,7 +801,10 @@ class DefectPhaseDiagram:
         ax.set_ylim(y_min_lim, y_max_lim)
 
         if legend:
-            ax.legend(fontsize=fontsize - 2, loc='upper left',
+            handles, names = ax.get_legend_handles_labels()
+            if solute_excess:
+                names = [self._with_solute_excess(name) for name in names]
+            ax.legend(handles, names, fontsize=fontsize - 2, loc='upper left',
                       bbox_to_anchor=(1, 1))
 
         fig.tight_layout()
@@ -805,6 +813,12 @@ class DefectPhaseDiagram:
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
+
+    def _with_solute_excess(self, label):
+        """`label` with the phase's solute excess n_solute / area [nm⁻²] (100 Å² per nm²)."""
+        phase = self.phases[self.labels.index(label)]
+        excess = 100.0 * phase['n_solute'] / phase['area']
+        return f"{label}, $\\Gamma$ = {excess:.2f} nm$^{{-2}}$"
 
     def _compute_energies(self):
         """

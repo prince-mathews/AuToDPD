@@ -548,6 +548,6 @@ def test_the_result_gives_the_structures_of_the_diagram_s_phases(tmp_path, monke
     monkeypatch.chdir(tmp_path)
     result, _ = _run(tmp_path, FakeRunner(energy_by_n_solute={1: -2.0, 2: -3.5}), interface="0")
     table = result.dpd_structures()
-    assert list(table["Phase"]) == ["n_solute=1", "n_solute=2"]
+    assert list(table["Phase"]) == ["n=1", "n=2"]
     assert list(table["Energy"]) == [-2.0, -3.5]
     assert {"Stable", "Stable_from", "Stable_to", "Final_structure"} <= set(table.columns)

@@ -56,7 +56,7 @@ def dpd_structures(out_path, dpd=None, temperature=0, stable_only=False):
     of every finished round of the search writing to `out_path`, as the search puts it in the diagram. Works
     after any number of rounds, also while the search runs; one round's structures are read at a time.
 
-    Columns: Phase (its label in the diagram, e.g. 'n_solute=3'), n_solute, Energy, Site_labels, Site_indices,
+    Columns: Phase (its label in the diagram, e.g. 'n=3'), n_solute, Energy, Site_labels, Site_indices,
     Job_name, Initial_structure (as constructed), Final_structure (relaxed). With the diagram `dpd` (e.g.
     `SearchResult.dpd`) also Stable (on the lowest-energy envelope at `temperature` within the diagram's
     chemical potential range) and Stable_from, Stable_to (that range [eV], NaN if not stable);
@@ -74,7 +74,7 @@ def dpd_structures(out_path, dpd=None, temperature=0, stable_only=False):
             continue
         for n_solute, group in table.groupby("n_solute"):
             best = min(group.itertuples(index=False), key=lambda r: (r.Energy, r.Site_indices))._asdict()
-            rows.append({"Phase": f"n_solute={n_solute}", "n_solute": n_solute, "Energy": best["Energy"],
+            rows.append({"Phase": f"n={n_solute}", "n_solute": n_solute, "Energy": best["Energy"],
                          "Site_labels": best["Site_labels"], "Site_indices": best["Site_indices"],
                          "Job_name": best.get("Job_name"), "Initial_structure": best.get("Initial_structure"),
                          "Final_structure": best.get("Final_structure")})

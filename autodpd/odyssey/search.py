@@ -168,7 +168,7 @@ class Search:
             if len(prev_round) == 0:
                 continue
             best_row = prev_round.iloc[0]
-            self.dpd.add_phase(f"n_solute={n_prev}", n_solute=n_prev, n_total=self.n_atoms_cell,
+            self.dpd.add_phase(f"n={n_prev}", n_solute=n_prev, n_total=self.n_atoms_cell,
                                 e_alloy=best_row["Energy"], e_pure=self.energy_clean_defect, area=self.defect_area,
                                 clean_formation_energy=self.clean_defect_formation_energy)
             last_added = n_prev
@@ -444,7 +444,7 @@ class Search:
                  f"mu*({n_solute}) = {conclusion.mu_star:+.4f} eV")
 
         # add this round's best configuration as a new phase and re-plot the accumulating DPD
-        self.dpd.add_phase(f"n_solute={n_solute}", n_solute=n_solute, n_total=self.n_atoms_cell,
+        self.dpd.add_phase(f"n={n_solute}", n_solute=n_solute, n_total=self.n_atoms_cell,
                            e_alloy=conclusion.best_energy, e_pure=self.energy_clean_defect, area=self.defect_area,
                            clean_formation_energy=self.clean_defect_formation_energy)
 

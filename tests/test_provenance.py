@@ -132,7 +132,7 @@ def _diagram(results):
     dpd = DefectPhaseDiagram("Nb", [-3.0, 1.0], mu_host=-0.5, mu_solute_bulk=-1.0, temperatures=0)
     dpd.add_phase("clean defect", 0, 20, 0.0, 10.0, e_pure=0.0)
     for row in best_per_n(results).itertuples(index=False):
-        dpd.add_phase(f"n_solute={row.n_solute}", row.n_solute, 20, row.Energy, 10.0, e_pure=0.0)
+        dpd.add_phase(f"n={row.n_solute}", row.n_solute, 20, row.Energy, 10.0, e_pure=0.0)
     return dpd
 
 
@@ -140,7 +140,7 @@ def test_dpd_structures_gives_each_phase_with_its_structures(tmp_path, results):
     from autodpd.odyssey.provenance import dpd_structures
 
     table = dpd_structures(_round_files(tmp_path, results))
-    assert list(table["Phase"]) == ["n_solute=1", "n_solute=2", "n_solute=3", "n_solute=4"]
+    assert list(table["Phase"]) == ["n=1", "n=2", "n=3", "n=4"]
     assert list(table["Site_indices"]) == list(best_per_n(results)["Site_indices"])
     assert [s.cell[0, 0] for s in table["Final_structure"]] == pytest.approx([1.0, 2.0, 3.0, 4.0])
     assert all(s.get_chemical_symbols() == ["Ni"] for s in table["Initial_structure"])
