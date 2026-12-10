@@ -15,6 +15,11 @@ plots the formation energy of each arrangement against that chemical potential. 
 lowest line at any chemical potential is the stable one, so the crossings mark transitions between segregation
 states, with the clean defect at the low end and more heavily decorated ones as the chemical potential rises.
 
+![Defect phase diagram of Nb at the Σ5(310) grain boundary in Ni](docs/images/ni_nb_sigma5_310_defect_phase_diagram.png)
+
+*Nb at the Σ5(310) grain boundary in Ni, up to nine Nb atoms. The shaded regions are the stable segregation states;
+the dashed lines are the formation energies of the best configuration at each number of Nb atoms.*
+
 The stable segregation state sets properties such as the defect's energy and cohesion, and the diagram shows
 what to expect at a given composition without guessing the arrangement in advance. It is only as good as the
 arrangements put into it, which is why AuToDPD searches for the lowest-energy one at every concentration.
