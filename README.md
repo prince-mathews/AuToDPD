@@ -169,6 +169,18 @@ got, from another notebook.
 
 ## How the search works
 
+```mermaid
+flowchart TD
+    A["Defect supercell<br/>relaxed, without solute"] --> B["Sites and symmetry<br/>interface planes, site labels,<br/>repeats and twin operation"]
+    B --> C["Round n<br/>the strategy picks configurations with n solute atoms:<br/>beam search or genetic algorithm"]
+    C --> D["Calculations<br/>LAMMPS relaxations through pyiron and executorlib,<br/>on a Slurm cluster or locally"]
+    D --> E["Best configuration of the round<br/>added to the defect phase diagram"]
+    E --> F{"Stop?<br/>μ* positive for several rounds,<br/>or n_solute_max reached"}
+    F -- "no: round n + 1,<br/>grown from the best configurations" --> C
+    F -- yes --> G["Results<br/>defect phase diagram, structures, provenance"]
+    E -. optional .-> H["DFT check<br/>of the best configurations"]
+```
+
 1. **Sites and symmetry.** `identify_defect_sites` finds the interface plane(s) and labels every atom within a
    distance cutoff of a plane `<interface>-<shell>-<sub>` (with `:<copy>` when the cell holds several repeats of the
    interface unit). It works for any cell shape and plane normal. Defects with a mirror relation across the plane
@@ -367,9 +379,9 @@ autodpd/
         candidates.py            beam children, exploration and survivor selection
         stopping.py              mu* stopping rule and its plot
         settings.py              SearchSettings, ThermoReferences, DftSettings
-        pyiron_runner.py        PyironRunner: submission through executorlib, restarts, cleanup
-        lammps_runner.py        LammpsRunner, LammpsSpec, LammpsStage and the LAMMPS stage function
-        vasp_runner.py          VaspRunner, VaspStage and the VASP stage function with its restart rules
+        pyiron_runner.py         PyironRunner: submission through executorlib, restarts, cleanup
+        lammps_runner.py         LammpsRunner, LammpsSpec, LammpsStage and the LAMMPS stage function
+        vasp_runner.py           VaspRunner, VaspStage and the VASP stage function with its restart rules
         dft_selection.py         which configurations of a round go to DFT
         dft_stage.py             DftVerifier, DftSpec: DFT jobs alongside the search
         naming.py                job names
