@@ -253,7 +253,7 @@ def test_a_potential_given_as_plain_data_builds_the_same_runner(tmp_path):
 
 def test_an_interface_that_was_not_detected_is_rejected_not_silently_replaced(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(ValueError, match="interface '7' was not detected.*\['0', '1'\]"):
+    with pytest.raises(ValueError, match=r"interface '7' was not detected.*\['0', '1'\]"):
         _run(tmp_path, FakeRunner(energy_by_n_solute={}), interface="7")
 
 
