@@ -68,7 +68,8 @@ def identify_defect_sites(coords=None, lattice=None, path=None, plane_tolerance=
         of the supplied cell (n = h*b1 + k*b2 + l*b3). If None (default),
         every primitive (h, k, l) with |index| <= `max_index` is tried
         and the direction that best localizes the coordination-anomalous
-        atoms into planes is used. Pass it explicitly to skip the search.
+        atoms into planes is used: the one whose plane windows hold the most
+        anomalous atoms relative to all atoms (enrichment). Pass it explicitly to skip the search.
     max_index : int
         Largest |h|, |k|, |l| tried by the automatic search.
     min_selectivity : float
@@ -146,16 +147,18 @@ def identify_defect_sites(coords=None, lattice=None, path=None, plane_tolerance=
                 planes = _find_planes(frac, recip, anomalous, hkl, *settings, skip_short_periods=True, detection=mode)
                 if planes is None or planes[1] < min_selectivity:
                     continue
-                # candidates are ordered simplest-first, so strict '>' keeps the
-                # lowest-index direction among ties
-                if found is None or planes[1] > found[1][1] + 1e-9:
+                # ranked by enrichment, not selectivity: along a direction with a short period the
+                # windows hold most of the cell, so they hold all anomalous atoms and score a high
+                # selectivity without localizing anything. Candidates are ordered simplest-first, so
+                # strict '>' keeps the lowest-index direction among ties
+                if found is None or planes[4] > found[1][4] + 1e-9:
                     found = (hkl, planes, mode)
         if found:
             break
     if not found:
         return ({}, [], None) if return_geometry else ({}, [])
 
-    hkl, (planes, _, period, u), mode = found
+    hkl, (planes, _, period, u, _), mode = found
     # vacuum: no bond crosses it, and it is wider than the site cutoff, so the two faces never share sites
     # (a narrower gap is taken as part of an interface, e.g. of an unrelaxed one)
     gaps = vacuum_gaps(u, period, max(coord_factor * nn_distance, defect_site_distance_cutoff))
@@ -330,7 +333,9 @@ def _find_planes(frac, recip, anomalous, hkl, plane_tolerance, interface_order, 
     the concentration of anomalous atoms (for interfaces without a mirror relation, e.g. asymmetric
     ones); a plane sits at the mean position of the anomalous atoms around it.
 
-    Returns (planes, selectivity, period, u) with u the atoms' positions along the normal."""
+    Returns (planes, selectivity, period, u, enrichment) with u the atoms' positions along the normal.
+    selectivity: share of the anomalous atoms inside the plane windows minus share of all atoms there;
+    enrichment: the first share divided by the second."""
     n_vec = np.asarray(hkl, dtype=float) @ recip
     period = 1.0 / np.linalg.norm(n_vec)       # spacing of the periodic plane family
 
@@ -391,10 +396,12 @@ def _find_planes(frac, recip, anomalous, hkl, plane_tolerance, interface_order, 
     if not planes:
         return None
 
-    selectivity = (anomalous[in_window].sum() / max(anomalous.sum(), 1)) - in_window.mean()
+    captured = anomalous[in_window].sum() / max(anomalous.sum(), 1)
+    selectivity = captured - in_window.mean()
+    enrichment = captured / in_window.mean()  # in_window is not empty: every plane has atoms nearby
     planes = _one_plane_per_interface(planes, u, anomalous, period, defect_window, plane_tolerance, detection)
     planes = sorted(planes, reverse=(interface_order == 'descending'))
-    return planes, float(selectivity), period, u
+    return planes, float(selectivity), period, u, float(enrichment)
 
 
 def _circular_distance(a, b, period):

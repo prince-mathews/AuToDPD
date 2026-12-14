@@ -287,6 +287,7 @@ WIDE_INTERFACES = [  # file, normal (hkl), plane positions [A], repeats in the p
     ("S5_310_gb_code.POSCAR", (1, 0, 0), [0.0, 33.375], (1, 2), 34),
     ("S17.POSCAR", (0, 1, 0), [0.0, 101.536], (1, 2), 46),
     ("Ni_S5_210_minimal.POSCAR", (1, 0, 0), [0.0, 31.859], (1, 1), 13),
+    ("Mg_S7.POSCAR", (1, 0, 0), [0.0, 41.543], (1, 1), 19),
 ]
 
 
@@ -302,3 +303,14 @@ def test_a_wide_interface_is_found_once(fname, hkl, expected_planes, repeats, pe
     per = Counter(label.split("-")[0] for label in labels)
     assert per == {"0": per_interface, "1": per_interface}
     assert all(b["twin_operation"] == "mirror" for b in geometry["interfaces"].values())
+
+
+@pytest.mark.parametrize("detection", ["auto", "mirror", "anomaly"])
+def test_a_short_period_direction_whose_windows_hold_most_atoms_is_not_taken_for_the_normal(detection):
+    # Mg Sigma 7: along (0, 1, 0) the period is 8.4 A, so the plane windows hold 72 % of the atoms and with them
+    # every anomalous atom; along the true normal (1, 0, 0) they hold 4 %, with a share of the anomalous atoms
+    # (the interface is wider than the window). The second localizes them, the first does not.
+    labels, planes, geometry = identify_defect_sites(path=str(DATA_DIR / "Mg_S7.POSCAR"), detection=detection,
+                                                     return_geometry=True)
+    assert tuple(geometry["normal_hkl"]) == (1, 0, 0)
+    assert np.allclose(sorted(planes), [0.0, 41.543], atol=1e-3)
