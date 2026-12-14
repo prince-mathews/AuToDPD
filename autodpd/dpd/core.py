@@ -698,8 +698,9 @@ class DefectPhaseDiagram:
             unstable phases, and for the intersection marker lines.
             Default is ``2``.
         figsize : tuple of float, optional
-            Figure dimensions as ``(width, height)`` in inches.
-            Default is ``(8, 5)``.
+            Figure dimensions as ``(width, height)`` in inches, without the
+            legend: with ``legend=True`` the figure is widened by the
+            legend's width, so the plot keeps its size. Default is ``(8, 5)``.
         fontsize : int or float, optional
             Font size for axis labels and tick labels. Tick labels are
             rendered at the same size for consistency. Default is ``16``.
@@ -820,7 +821,7 @@ class DefectPhaseDiagram:
                     ))
 
         ax.set_xlabel(self.xlabel, fontsize=fontsize)
-        ax.set_ylabel(self.ylabel, fontsize=fontsize, labelpad=-5)
+        ax.set_ylabel(self.ylabel, fontsize=fontsize)
         ax.tick_params(axis='both', labelsize=fontsize)
         ax.set_xlim(x_min, x_max)
         ax.set_ylim(y_min_lim, y_max_lim)
@@ -832,6 +833,20 @@ class DefectPhaseDiagram:
             ax.legend(handles, names, fontsize=fontsize - 2, loc='upper left',
                       bbox_to_anchor=(1, 1))
 
+        if legend:
+            # the legend sits right of the plot: widen the figure by its width, so the plot keeps the
+            # width `figsize` gives it without a legend, however long the legend's entries are
+            box = ax.get_legend()
+            box.set_in_layout(False)
+            fig.tight_layout()
+            plot_width = ax.get_window_extent().width
+            box.set_in_layout(True)
+            fig.set_size_inches(figsize[0] + box.get_window_extent().width / fig.dpi, figsize[1])
+            fig.tight_layout()
+            # the layout's padding around the legend is not known in advance: correct for it once
+            # (the plot's width changes one to one with the figure's)
+            fig.set_size_inches(fig.get_size_inches()[0] + (plot_width - ax.get_window_extent().width) / fig.dpi,
+                                figsize[1])
         fig.tight_layout()
         if boundary_labels:
             _stagger(ax, boundary_labels, intersection_labels)

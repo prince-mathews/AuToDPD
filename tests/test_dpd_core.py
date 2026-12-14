@@ -229,6 +229,17 @@ class TestPlotAtTemperature:
         assert sorted(ax.get_legend_handles_labels()[1]) == ["Phase A", "Phase B"]  # the phase labels stay
         plt.close(fig)
 
+    def test_the_legend_widens_the_figure_and_leaves_the_plot_its_size(self, base_dpd):
+        import matplotlib.pyplot as plt
+        widths = {}
+        for legend in (True, False):
+            fig, ax = base_dpd.plot_at_temperature(300, figsize=(8, 5), legend=legend)
+            widths[legend] = (fig.get_size_inches()[0], ax.get_window_extent().width / fig.dpi)
+            plt.close(fig)
+        assert widths[False][0] == pytest.approx(8.0)
+        assert widths[True][0] > 9.0                                       # room for the legend added on the right
+        assert widths[True][1] == pytest.approx(widths[False][1], abs=0.02)  # the plot itself keeps its width
+
     def test_the_solute_excess_can_be_left_out_of_the_legend(self, base_dpd):
         import matplotlib.pyplot as plt
         fig, ax = base_dpd.plot_at_temperature(300, solute_excess=False)
