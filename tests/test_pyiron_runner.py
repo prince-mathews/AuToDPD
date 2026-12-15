@@ -1795,3 +1795,165 @@ def test_a_round_with_stages_in_one_call_finishes():
     assert status == {"job_1_0": "finished", "job_1_1": "finished", "job_1_2": "finished"}
     assert runner.executor.keys[0].startswith("job_1_0_s2_and1_") and len(runner.executor.keys) == 2, \
         "one call per queue job"
+
+
+# -- the Slurm queue's job limit ------------------------------------------------------------------------------
+
+SBATCH_REFUSAL = ("sbatch: error: QOSMaxSubmitJobPerUserLimit\n"
+                  "sbatch: error: Batch job submission failed: Job violates accounting/QOS policy (job submit limit, "
+                  "user's size and/or time limits)\n")
+
+
+def _refused():
+    """What executorlib hands back for a call sbatch refused: the CalledProcessError of the submission."""
+    import subprocess
+
+    return subprocess.CalledProcessError(1, ["sbatch", "run_queue.sh"], output=SBATCH_REFUSAL)
+
+
+class _FakeQueue:
+    """Stands in for SlurmQueue: a job limit, and the user's jobs in the queue as squeue would count them."""
+
+    def __init__(self, limit, counts=(0,), source="QOS normal"):
+        self.limit, self.source, self.counts, self.asked = limit, source, list(counts), 0
+
+    def jobs_in_queue(self):
+        self.asked += 1
+        return self.counts[min(self.asked, len(self.counts)) - 1]
+
+
+class _RefusingExecutor(_JobExecutor):
+    """A _JobExecutor whose first `n_refused` calls are refused by sbatch; the submission times are recorded."""
+
+    def __init__(self, n_refused):
+        super().__init__()
+        self.n_refused, self.times = n_refused, []
+
+    def submit(self, fn, *args, resource_dict=None, progress_file=None, **kwargs):
+        import time
+
+        self.times.append(time.monotonic())
+        if len(self.times) > self.n_refused:
+            return super().submit(fn, *args, resource_dict=resource_dict, **kwargs)
+        self.keys.append(resource_dict["cache_key"])
+        future = Future()
+        future.set_exception(_refused())
+        return future
+
+
+def test_a_job_refused_for_the_job_limit_is_submitted_again_after_a_pause_without_counting_as_a_restart(monkeypatch):
+    monkeypatch.setattr(pb, "REFUSAL_FIRST_WAIT", 0.2)
+    candidates = [frozenset({0}), frozenset({1})]
+    messages = []
+    runner = _runner(Stage(_stage_one), candidates_per_job=2, log=messages.append)
+    runner.executor = _RefusingExecutor(n_refused=2)
+    status, _ = runner.wait_for_completion(candidates, 1, runner.submit(candidates, 1), poll_interval=5,
+                                            max_restarts=0)
+
+    assert status == {"job_1_0": "finished", "job_1_1": "finished"}, "no restart was used up"
+    times = runner.executor.times
+    assert len(times) == 3 and times[1] - times[0] >= 0.2 and times[2] - times[1] >= 0.4, "waits 0.2 s, then 0.4 s"
+    assert sum("Slurm refused a queue job because of a job limit (QOSMaxSubmitJobPerUserLimit): its 2 "
+               "candidate(s) go back in line" in m for m in messages) == 2
+    assert not any("aborted" in m or "restarting" in m for m in messages)
+    assert runner._refusal_wait == 0.2, "a job got through: the next refusal waits the first pause again"
+
+
+def test_slurm_refusing_every_job_for_a_long_time_stops_the_run_with_what_to_do(monkeypatch):
+    monkeypatch.setattr(pb, "REFUSAL_FIRST_WAIT", 0.01)
+    monkeypatch.setattr(pb, "REFUSAL_GIVE_UP_SECONDS", 0.05)
+    runner = _runner(Stage(_stage_one), candidates_per_job=1, log=lambda m: None)
+    runner.slurm_queue = _FakeQueue(limit=None)
+    runner.executor = _RefusingExecutor(n_refused=1000)
+    candidates = [frozenset({0})]
+    with pytest.raises(RuntimeError, match=r"refused every job for .*QOSMaxSubmitJobPerUserLimit.*resume"):
+        runner.wait_for_completion(candidates, 1, runner.submit(candidates, 1), poll_interval=5)
+
+
+def test_a_job_whose_later_call_was_refused_waits_for_its_earlier_call_before_it_is_queued_again(monkeypatch):
+    monkeypatch.setattr(pb, "REFUSAL_FIRST_WAIT", 60)
+    first_call = Future()
+
+    class _Executor:
+        def __init__(self):
+            self.n = 0
+
+        def submit(self, fn, *args, **kwargs):
+            self.n += 1
+            if self.n == 1:
+                return first_call  # queued in Slurm, not done yet
+            refused = Future()
+            refused.set_exception(_refused())
+            return refused
+
+    candidate = frozenset({0})
+    runner = _runner([Stage(_stage_one), Stage(_stage_two, resource_dict={"cores": 4})], log=lambda m: None)
+    runner.executor = _Executor()
+    runner.submit([candidate], 1)
+    runner._collect_job_results(poll_interval=60)
+    assert runner._backlog == [] and len(runner._refused) == 1, "not queued while its first call may still run"
+
+    first_call.set_result([("ok", ("finished", None), [1.0])])
+    runner._collect_job_results(poll_interval=60)
+    assert runner._backlog == [candidate] and runner._refused == []
+    assert not runner._children[candidate].done(), "no error: it does not count as failed"
+    runner._fill_jobs(1)
+    assert runner.executor.n == 2, "nothing is submitted while waiting after the refusal"
+
+
+def test_jobs_are_submitted_only_while_the_queue_limit_leaves_room_with_every_job_of_the_user_counted():
+    candidates = [frozenset({i}) for i in range(10)]
+    messages = []
+    runner = _runner(Stage(_stage_one), candidates_per_job=1, max_cores=100, log=messages.append)
+    runner.slurm_queue = _FakeQueue(limit=5, counts=[3])  # 3 jobs of other work already in the queue
+    runner.executor = _RecordingExecutor()
+    runner.submit(candidates, 1)
+
+    assert len(runner.executor.calls) == 2
+    assert runner.slurm_queue.asked == 1, "counted once, the jobs submitted since are added"
+    assert any("the Slurm queue holds 5 of your jobs, its limit is 5: waiting for room" in m for m in messages)
+
+
+def test_the_queue_is_counted_again_after_a_while_and_its_free_room_filled():
+    candidates = [frozenset({i}) for i in range(10)]
+    runner = _runner(Stage(_stage_one), candidates_per_job=1, log=lambda m: None)
+    runner.slurm_queue = _FakeQueue(limit=4, counts=[4, 4, 1])  # the 4 jobs are other work
+    runner.executor = _RecordingExecutor()
+    runner.submit(candidates, 1)
+    runner._fill_jobs(1)
+    assert len(runner.executor.calls) == 0 and runner.slurm_queue.asked == 1, "not counted again so soon"
+    for expected in (0, 3):
+        runner._queue_counted_at -= pb.QUEUE_COUNT_SECONDS  # the count is old: taken again
+        runner._fill_jobs(1)
+        assert len(runner.executor.calls) == expected
+    assert runner.slurm_queue.asked == 3, "3 of the other jobs left the queue: 3 places filled, no count per job"
+
+
+def test_without_squeue_only_max_cores_limits_the_jobs_and_the_log_says_so_once():
+    candidates = [frozenset({i}) for i in range(6)]
+    messages = []
+    runner = _runner(Stage(_stage_one), candidates_per_job=1, log=messages.append)
+    runner.slurm_queue = _FakeQueue(limit=2, counts=[None])
+    runner.executor = _RecordingExecutor()
+    runner.submit(candidates, 1)
+    assert len(runner.executor.calls) == 6
+    assert sum("squeue could not be run" in m for m in messages) == 1
+
+
+def test_the_queue_limit_is_read_for_the_runs_partitions_and_logged():
+    seen, messages = {}, []
+
+    def make_queue(partitions):
+        seen["partitions"] = partitions
+        return _FakeQueue(limit=100)
+
+    runner = _runner(Stage(_stage_one, resource_dict={"partition": "big", "cores": 1}), max_cores=150,
+                     resource_dict={"cores": 1, "partition": "cpu"}, log=messages.append)
+    runner._read_queue_limit(make_queue)
+    assert seen["partitions"] == ["cpu", "big"]
+    assert any("Slurm job limit: 100 jobs per user in the queue (QOS normal)" in m
+               and "fewer than the 150 queue jobs max_cores would" in m for m in messages)
+
+    messages.clear()
+    runner._read_queue_limit(lambda partitions: _FakeQueue(limit=None, source="none is set"))
+    assert any("Slurm job limit per user: none is set; only max_cores limits" in m for m in messages)

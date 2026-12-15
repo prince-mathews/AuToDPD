@@ -93,6 +93,7 @@ from tqdm.auto import tqdm as progress_bar
 from autodpd.odyssey.logging_utils import Logger
 from autodpd.odyssey.result_cache import ResultCache, describe_setup, structure_key
 from autodpd.odyssey.run_lock import RunLock
+from autodpd.odyssey.slurm_queue import SlurmQueue, refusal_reason
 
 
 def reuse_or_clear_existing_job(pr, job_name):
@@ -248,6 +249,10 @@ NO_OUTPUT_MESSAGE = "terminated without producing output"  # executorlib: queue 
 NO_OUTPUT_GRACE_SECONDS = 30  # pause before restarting after that message (see wait_for_completion)
 DELETE_RETRY_PAUSES = (1, 2, 4, 8, 16)  # seconds waited before each retry of a locked database
 TIMING_WINDOW = 200  # how many of the latest candidates' worker times size the queue jobs
+QUEUE_COUNT_SECONDS = 10  # the user's jobs in the Slurm queue are counted (squeue) at most this often
+REFUSAL_FIRST_WAIT = 30  # seconds nothing is submitted after Slurm refused a job for a job limit ...
+REFUSAL_MAX_WAIT = 300  # ... doubling with every refusal in a row, up to this
+REFUSAL_GIVE_UP_SECONDS = 1800  # refusals with no queue job finishing in between for this long stop the run
 
 
 def _remove_jobs(pr, job_names, sleep=time.sleep):
@@ -574,9 +579,21 @@ class _QueueJob:
     future: object        # the last call's Future
     progress_files: list  # one per call
     submitted_at: float
+    futures: list = field(default_factory=list)  # every call's Future, in order (the last one is `future`)
     offsets: dict = field(default_factory=dict)  # progress file -> bytes read so far
     started: dict = field(default_factory=dict)  # call index -> task indices started
     done: dict = field(default_factory=dict)     # call index -> task indices done
+
+
+def _refusal_of(job):
+    """The error of a call of `job` that Slurm refused for its job limit (see `refusal_reason`), or None. Any call
+    can be the refused one: executorlib submits a job's later calls at once, each waiting on the one before it."""
+    for future in job.futures or [job.future]:
+        if future.done() and not future.cancelled():
+            error = future.exception()
+            if refusal_reason(error) is not None:
+                return error
+    return None
 
 
 def _names_a_partition(*resource_dicts):
@@ -649,7 +666,11 @@ class PyironRunner:
             calculates one candidate at a time, so for Slurm the runner keeps at most
             max_cores // (cores of the most demanding stage) queue jobs queued or running
             (executorlib's pysqa-based executor does not accept max_cores); local runs hand
-            it to executorlib. None means no limit.
+            it to executorlib. None means no limit. With Slurm the queue's own limit on the
+            number of jobs per user is read as well (`autodpd.odyssey.slurm_queue`), and jobs are
+            submitted only while all of the user's jobs in the queue stay below it; a job Slurm
+            refuses for that limit anyway is submitted again a little later, without counting
+            as a restart.
         pysqa_config_directory : path to the pysqa config directory pyiron's
             own queue submission already uses, if it isn't the default location.
             Only meaningful for executor_cls=SlurmClusterExecutor.
@@ -755,6 +776,15 @@ class PyironRunner:
         self.max_cores = max_cores
         self.pysqa_config_directory = pysqa_config_directory
         self.executor = None
+        # the Slurm queue's job limit (a SlurmQueue, read when the runner is entered), and the user's jobs in the
+        # queue as last counted plus those submitted since (None: not counted yet, or cannot be)
+        self.slurm_queue = None
+        self._queue_count, self._queue_counted_at = None, 0.0
+        self._queue_warnings = set()  # the warnings about the queue limit given already (once each)
+        # after Slurm refused a job for its job limit: nothing is submitted until _hold_until; the next wait; when
+        # the refusals without a queue job finishing in between began; refused jobs waiting for their other calls
+        self._hold_until, self._refusal_wait, self._refused_since = 0.0, REFUSAL_FIRST_WAIT, None
+        self._refused = []
         self._stage_seconds = [deque(maxlen=TIMING_WINDOW) for _ in self.stages]
         self._backlog = []  # candidates of the current round waiting for a queue job
         self._children = {}  # candidate -> its own Future, resolved from its queue job's results
@@ -847,11 +877,27 @@ class PyironRunner:
             # executorlib's pysqa-based executor refuses max_cores ("The number of cores cannot
             # be controlled with the pysqa based backend"), so submit() throttles by itself.
             executor_kwargs["pysqa_config_directory"] = self.pysqa_config_directory
+            if self.slurm_queue is None:
+                self._read_queue_limit()
         else:
             executor_kwargs["max_cores"] = self.max_cores
         self.executor = self.executor_cls(**executor_kwargs).__enter__()
         self._entered = True
         return self
+
+    def _read_queue_limit(self, make_queue=SlurmQueue):
+        """Reads the Slurm queue's job limit for the partitions this runner submits to, and logs it."""
+        partitions = [d.get("partition") for d in [self.resource_dict] + [s.resource_dict or {} for s in self.stages]]
+        self.slurm_queue = make_queue(partitions)
+        limit = self.slurm_queue.limit
+        if limit is None:
+            self.log(f"Slurm job limit per user: {self.slurm_queue.source}; only max_cores limits the jobs in the queue")
+            return
+        line = (f"Slurm job limit: {limit} jobs per user in the queue ({self.slurm_queue.source}); jobs are submitted "
+                f"only while all your jobs in the queue (squeue) stay below it")
+        if self._throttled() and self._max_in_flight() * len(self._stage_groups()) > limit:
+            line += f", which allows fewer than the {self._max_in_flight()} queue jobs max_cores would"
+        self.log(line)
 
     def _start_fresh_executor(self):
         """Closes the executor and opens a new one, with its cache folder cleared (if
@@ -921,12 +967,46 @@ class PyironRunner:
 
     def _fill_jobs(self, n_solute):
         """Submits queue jobs for the waiting candidates, as many as max_cores allows (with Slurm; a local
-        executor limits itself)."""
+        executor limits itself) and, with Slurm, as the queue's job limit leaves room for. Nothing while waiting
+        after a refusal (`_hold_after_refusal`)."""
+        if time.monotonic() < self._hold_until:
+            return
         limit = self._max_in_flight() if self._throttled() else None
+        per_job = len(self._stage_groups())  # one Slurm job per call of a queue job
         while self._backlog and (limit is None or len(self._jobs) < limit):
+            room = self._queue_room()
+            if room is not None and room < per_job:
+                if "full" not in self._queue_warnings:
+                    self._queue_warnings.add("full")
+                    self.log(f"  the Slurm queue holds {self._queue_count} of your jobs, its limit is "
+                             f"{self.slurm_queue.limit}: waiting for room before submitting more")
+                break
             size = self._job_size()
             group, self._backlog = self._backlog[:size], self._backlog[size:]
             self._submit_job(group, n_solute)
+            if self._queue_count is not None:
+                self._queue_count += per_job
+
+    def _queue_room(self):
+        """How many more jobs the Slurm queue's job limit leaves room for now, all of the user's jobs counted (the
+        count is taken again at most every QUEUE_COUNT_SECONDS; jobs submitted since are added to it). None if
+        there is no known limit or the jobs cannot be counted."""
+        if self.slurm_queue is None or self.slurm_queue.limit is None:
+            return None
+        now = time.monotonic()
+        if self._queue_count is None or now - self._queue_counted_at >= QUEUE_COUNT_SECONDS:
+            count = self.slurm_queue.jobs_in_queue()
+            if count is None:
+                if "squeue" not in self._queue_warnings:
+                    self._queue_warnings.add("squeue")
+                    self.log("  WARNING: squeue could not be run, so your jobs in the queue are not counted; only "
+                             "max_cores limits them (a job Slurm refuses is still submitted again later)")
+                self._queue_count = None
+                return None
+            # this run's own jobs count even before squeue shows them (executorlib submits in the background)
+            self._queue_count = max(count, len(self._jobs) * len(self._stage_groups()))
+            self._queue_counted_at = now
+        return self.slurm_queue.limit - self._queue_count
 
     @staticmethod
     def _job_key(entries):
@@ -951,7 +1031,7 @@ class PyironRunner:
             self._attempts[c] = self._attempts.get(c, -1) + 1
             names[c] = self._stage_names(c, n_solute)
         structures = [self.namer.structure_for(c) for c in group]
-        keys, progress_files, future = [], [], None
+        keys, progress_files, futures, future = [], [], [], None
         for stage_indices in self._stage_groups():
             last = stage_indices[-1]
             is_last = last == len(self.stages) - 1
@@ -974,7 +1054,8 @@ class PyironRunner:
                 **call_kwargs)
             keys.append(key)
             progress_files.append(progress_file)
-        job = _QueueJob(list(group), keys, future, progress_files, now)
+            futures.append(future)
+        job = _QueueJob(list(group), keys, future, progress_files, now, futures=futures)
         self._jobs[keys[-1]] = job
         for c in group:
             self._job_of[c] = job
@@ -992,6 +1073,7 @@ class PyironRunner:
                 self._finish_job(job)
             elif read_files:
                 self._read_job_progress(job)
+        self._requeue_refused()
 
     def _read_job_progress(self, job):
         last = len(job.progress_files) - 1
@@ -1029,7 +1111,13 @@ class PyironRunner:
         failure, ...), the candidates it had finished keep their results (from the progress file), the ones it
         was working on get the job's error, and the ones it had not started yet are submitted again without
         counting as failed (`JobEndedBeforeItStarted`). Without any progress record to tell them apart, every
-        unfinished candidate gets the error."""
+        unfinished candidate gets the error. A job Slurm refused for its job limit never ran: its candidates are
+        queued again instead (`_requeue_refused`)."""
+        refused = _refusal_of(job)
+        if refused is not None:
+            self._refused.append((job, refused))
+            return
+        self._refusal_wait, self._refused_since = REFUSAL_FIRST_WAIT, None  # a job got through: Slurm takes jobs
         error = job.future.exception()
         failed = error is not None
         if error is None:
@@ -1062,6 +1150,53 @@ class PyironRunner:
                 os.remove(path)
             except OSError:
                 pass
+
+    def _requeue_refused(self):
+        """Puts the candidates of every job Slurm refused back at the front of the queue, without an error, so
+        they do not count as failed. Only once every call of the job is done: when a later call was refused, an
+        earlier one may still be queued or running, and must finish before the candidates are submitted again
+        (they then reuse its finished stage jobs instead of running it a second time)."""
+        waiting = []
+        for job, error in self._refused:
+            if not all(f.done() for f in job.futures):
+                waiting.append((job, error))
+                continue
+            candidates = [c for c in job.candidates
+                          if self._job_of.get(c) is job and c in self._children and not self._children[c].done()]
+            for c in candidates:
+                self._job_of.pop(c, None)
+            self._backlog[:0] = candidates
+            self._delete_task_files(job.keys, keep=False)  # only Slurm's refusal is in them
+            for path in job.progress_files:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            self._hold_after_refusal(error, len(candidates))
+        self._refused = waiting
+
+    def _hold_after_refusal(self, error, n_candidates):
+        """After a refusal for the job limit: nothing is submitted for a while, longer with every refusal in a row,
+        and the queue is counted again before the next submission. Raises once Slurm has refused jobs for
+        REFUSAL_GIVE_UP_SECONDS without any queue job getting through in between."""
+        now = time.monotonic()
+        reason = refusal_reason(error)
+        if self._refused_since is None:
+            self._refused_since = now
+        elif now - self._refused_since > REFUSAL_GIVE_UP_SECONDS:
+            limit = self.slurm_queue.limit if self.slurm_queue is not None else None
+            raise RuntimeError(
+                f"Slurm has refused every job for {_duration(REFUSAL_GIVE_UP_SECONDS)} because of a job limit "
+                f"({reason}; the limit read for this run: {limit if limit is not None else 'unknown'}). Make room "
+                f"in the queue (squeue -u $USER shows your jobs) or lower max_cores, then resume the search: the "
+                f"results finished so far are kept.")
+        self._queue_count = None  # counted again before the next submission
+        if now < self._hold_until:
+            return  # one of several jobs refused together: already waiting
+        self._hold_until = now + self._refusal_wait
+        self.log(f"  Slurm refused a queue job because of a job limit ({reason}): its {n_candidates} candidate(s) "
+                 f"go back in line, not counted as a restart; nothing is submitted for {self._refusal_wait:g} s")
+        self._refusal_wait = min(2 * self._refusal_wait, REFUSAL_MAX_WAIT)
 
     def _log_jobs(self, n_solute):
         """One log line on the round's queue jobs: how many, their sizes, and the longest time a call of one (its
@@ -1232,6 +1367,7 @@ class PyironRunner:
         self._children = {c: Future() for c in candidates}
         self._job_of = {}
         self._backlog = list(candidates)
+        self._queue_warnings.discard("full")  # said again in a round the queue is full in
         if candidates:
             if self.candidates_per_job is not None:
                 size = f"{self.candidates_per_job} candidate(s) per queue job (candidates_per_job)"
@@ -1353,11 +1489,16 @@ class PyironRunner:
                 timeout = poll_interval
                 if delayed:
                     timeout = max(0.0, min(timeout, min(delayed.values()) - time.monotonic()))
+                if self._backlog and self._hold_until > time.monotonic():  # submit again once the hold ends
+                    timeout = max(0.0, min(timeout, self._hold_until - time.monotonic()))
                 if any(f.done() for f in pending.values()):
                     timeout = 0.0  # resolved from a progress file: handle it now
                 # Return as soon as ANY queue job finishes (not after all of them), so a freed place is filled
-                # from the backlog at once instead of up to `poll_interval` later.
-                waitables = [job.future for job in self._jobs.values()] or list(pending.values())
+                # from the backlog at once instead of up to `poll_interval` later. Refused jobs whose other calls
+                # are still running are watched too.
+                waitables = ([job.future for job in self._jobs.values()]
+                             + [f for job, _ in self._refused for f in job.futures if not f.done()])
+                waitables = waitables or list(pending.values())
                 if waitables:
                     wait_futures(waitables, timeout=timeout, return_when=FIRST_COMPLETED)
                 else:
