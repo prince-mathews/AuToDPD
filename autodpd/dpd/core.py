@@ -828,6 +828,10 @@ class DefectPhaseDiagram:
 
         if legend:
             handles, names = ax.get_legend_handles_labels()
+            # in the order the phases were added (by concentration, as a search adds them), not the
+            # drawing order, which puts the phases that are never stable first
+            entries = sorted(zip(handles, names), key=lambda entry: self.labels.index(entry[1]))
+            handles, names = [h for h, _ in entries], [name for _, name in entries]
             if solute_excess:
                 names = [self._with_solute_excess(name) for name in names]
             ax.legend(handles, names, fontsize=fontsize - 2, loc='upper left',

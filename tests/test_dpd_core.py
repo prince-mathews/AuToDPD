@@ -229,6 +229,16 @@ class TestPlotAtTemperature:
         assert sorted(ax.get_legend_handles_labels()[1]) == ["Phase A", "Phase B"]  # the phase labels stay
         plt.close(fig)
 
+    def test_the_legend_lists_the_phases_in_the_order_they_were_added(self):
+        import matplotlib.pyplot as plt
+        dpd = DefectPhaseDiagram('Nb', [-2.0, 0.0], mu_host=-5.0, mu_solute_bulk=-10.0, temperatures=0)
+        dpd.add_phase('clean', n_solute=0, n_total=100, e_alloy=-500.0, e_pure=-500.0, area=100.0)
+        _add(dpd, 1, -1.0)
+        _add(dpd, 2, -1.0)  # n=1 is never stable, so it is drawn first, as a dashed line
+        fig, ax = dpd.plot_at_temperature(0, solute_excess=False)
+        assert [t.get_text() for t in ax.get_legend().get_texts()] == ['clean', 'n=1', 'n=2']
+        plt.close(fig)
+
     def test_the_legend_widens_the_figure_and_leaves_the_plot_its_size(self, base_dpd):
         import matplotlib.pyplot as plt
         widths = {}
