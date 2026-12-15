@@ -221,6 +221,72 @@ def test_a_round_whose_relaxations_are_all_excluded_ends_the_search(tmp_path, mo
     assert any("every configuration of n_solute=1 was excluded" in line for line in logged)
 
 
+def test_rows_without_a_value_for_excluded_are_not_excluded():
+    from autodpd.odyssey.provenance import best_per_n
+    from autodpd.odyssey.strategies.base import eligible
+
+    old = pd.DataFrame({"n_solute": [1, 1], "Energy": [-2.0, -1.0], "Site_indices": [(0,), (1,)],
+                        "Site_labels": ["a", "b"]})  # a round saved without the check
+    new = pd.DataFrame({"n_solute": [2, 2], "Energy": [-4.0, -3.0], "Site_indices": [(0, 1), (0, 2)],
+                        "Site_labels": ["a_b", "a_c"], "Excluded": [True, False]})
+    mixed = pd.concat([old, new], ignore_index=True)
+    assert eligible(mixed)["Energy"].tolist() == [-2.0, -1.0, -3.0]
+    assert best_per_n(mixed)["Energy"].tolist() == [-2.0, -3.0]
+
+
+def _drop_check_columns(tmp_path, n_solute):
+    """Rewrites a round file as a version without the relaxation check would have saved it."""
+    from autodpd.odyssey import results_store
+
+    out_path = str(tmp_path / "results.pkl.gz")
+    df = results_store.read_round(out_path, n_solute)
+    df = df.drop(columns=["Grain_slide", "Pure_interface_change", "Flagged_relaxation", "Excluded"])
+    results_store.write_round(out_path, n_solute, df)
+    os_path = Path(out_path)
+    if os_path.exists():
+        os_path.unlink()  # the combined file is rebuilt from the round files
+
+
+def test_a_resumed_search_measures_rounds_saved_without_the_check(tmp_path, monkeypatch):
+    from autodpd.odyssey import results_store
+
+    monkeypatch.chdir(tmp_path)
+    _search(tmp_path, n_solute_max=1)
+    _drop_check_columns(tmp_path, 1)
+    result, logged, _ = _search(tmp_path, n_solute_max=2, exclude_sliding=True)
+    assert any("n_solute=1 was saved without the relaxation check: measured now" in line for line in logged)
+    saved = results_store.read_round(str(tmp_path / "results.pkl.gz"), 1)
+    assert (saved["Excluded"] == saved["Site_indices"].map(lambda t: 0 in t)).all()
+    df = result.results
+    for n in (1, 2):  # both rounds are in the diagram, each without its sliding relaxations
+        kept = df[(df["n_solute"] == n) & ~df["Excluded"]]
+        assert result.dpd.phases[n]["e_alloy"] == pytest.approx(kept["Energy"].min())
+    assert sorted(result.dpd_structures()["n_solute"]) == [1, 2]
+
+
+def test_a_resumed_search_sets_excluded_again_from_the_current_setting(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _search(tmp_path, n_solute_max=1, exclude_sliding=True)
+    result, logged, _ = _search(tmp_path, n_solute_max=2, exclude_sliding=False)
+    assert any("n_solute=1: Excluded set again for exclude_sliding=False" in line for line in logged)
+    df = result.results
+    assert not df["Excluded"].any()
+    n1 = df[df["n_solute"] == 1]
+    assert result.dpd.phases[1]["e_alloy"] == pytest.approx(n1["Energy"].min())  # the sliding one is back
+
+
+def test_results_without_structures_are_left_unchecked_with_one_warning(tmp_path, monkeypatch):
+    class NoStructures(SlidingRunner):
+        def extract_round_results(self, candidates, n_solute, status_by_name, job_name_map, sites):
+            return super().extract_round_results(candidates, n_solute, status_by_name, job_name_map,
+                                                 sites).drop(columns=["Final_structure"])
+
+    monkeypatch.chdir(tmp_path)
+    result, logged, _ = _search(tmp_path, make_runner=NoStructures)
+    assert "Flagged_relaxation" not in result.results.columns and set(result.results["n_solute"]) == {1, 2}
+    assert sum("relaxation check cannot measure them" in line for line in logged) == 1
+
+
 def test_fixed_grain_interiors_reach_every_candidate_and_are_logged(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     result, logged, seen = _search(tmp_path, n_solute_max=1, fix_grain_interiors=12.0)

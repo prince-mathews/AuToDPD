@@ -541,7 +541,7 @@ def test_a_plain_bicrystal_keeps_the_two_interface_formula_and_gets_no_warning(t
     result, messages = _run_cell(tmp_path, read(S5), lambda namer: FakeRunner(energy_by_n_solute={}), -500.0,
                                  interface="0")
     assert result.dpd.phases[0]["clean_formation_energy"] is None
-    assert not any("WARNING" in m for m in messages)
+    assert not any("stacked along the interface normal" in m for m in messages)
 
 
 def test_the_result_gives_the_structures_of_the_diagram_s_phases(tmp_path, monkeypatch):

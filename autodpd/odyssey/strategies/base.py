@@ -18,8 +18,10 @@ from dataclasses import dataclass, field
 
 
 def eligible(df):
-    """`df` without the rows left out of the search (`Excluded` column, see `SearchSettings.exclude_sliding`)."""
-    return df[~df["Excluded"].astype(bool)] if "Excluded" in df.columns and len(df) else df
+    """`df` without the rows left out of the search (`Excluded` column, see `SearchSettings.exclude_sliding`).
+    Only rows marked True are left out: a row without a value (a round saved without the check, combined with
+    later ones) is not excluded."""
+    return df[~df["Excluded"].eq(True)] if "Excluded" in df.columns and len(df) else df
 
 
 @dataclass

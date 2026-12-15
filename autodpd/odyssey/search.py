@@ -67,7 +67,8 @@ class Search:
         relaxation_check : optional `autodpd.odyssey.relaxation_check.RelaxationCheck`. Every result is measured
             for grains sliding and changes at the undecorated interface as it arrives (columns Grain_slide,
             Pure_interface_change, Flagged_relaxation, Excluded); with `settings.exclude_sliding` the flagged
-            ones are left out of the search (see `SearchSettings`).
+            ones are left out of the search (see `SearchSettings`). On resume, saved rounds without these
+            columns are measured, and Excluded is set again from the current `exclude_sliding`.
         """
         if site_permutations is None:
             raise TypeError("Search needs site_permutations (the symmetry of the sites): "
@@ -114,6 +115,7 @@ class Search:
         self.dft_wait_at_end = dft_wait_at_end
         self.relaxation_check = relaxation_check
         self.exclude_sliding = settings.exclude_sliding
+        self._warned_unchecked = False  # the warning that results cannot be checked is logged once
         if self.exclude_sliding and relaxation_check is None:
             raise ValueError("settings.exclude_sliding needs a relaxation_check to find the configurations to exclude")
 
@@ -154,7 +156,7 @@ class Search:
         self.resumed_from_checkpoint = True
 
         try:
-            prior_df = results_store.load_results(self.out_path, light_only=True)
+            prior_df = self._load_prior_results()
         except FileNotFoundError:
             prior_df = pd.DataFrame()  # the error below says what is missing and what to do
         completed_rounds = set(range(1, self.start_n_solute))
@@ -349,17 +351,63 @@ class Search:
 
     def _checked(self, part):
         """`part` of a round's results with the relaxation check's columns, if there is a check."""
-        if self.relaxation_check is None or len(part) == 0 or "Final_structure" not in part.columns:
+        if self.relaxation_check is None or len(part) == 0:
+            return part
+        missing = [c for c in ("Initial_structure", "Final_structure") if c not in part.columns]
+        if missing:
+            if not self._warned_unchecked:
+                self.log(f"  WARNING: the results have no {' and no '.join(missing)} column, so the relaxation "
+                         f"check cannot measure them: they stay in the search unchecked (no Grain_slide, "
+                         f"Flagged_relaxation or Excluded)")
+                self._warned_unchecked = True
             return part
         part = self.relaxation_check.add_columns(part)
         part["Excluded"] = part["Flagged_relaxation"] & self.exclude_sliding
         return part
 
+    def _load_prior_results(self):
+        """The light columns of the results saved so far, for a resume. With a relaxation check, each round file
+        is first brought in line with it (`_brought_up_to_date`); a file is rewritten only if that changed it.
+        Raises FileNotFoundError like `results_store.load_results`."""
+        rounds = results_store.saved_rounds(self.out_path)
+        if self.relaxation_check is None or not rounds:
+            return results_store.load_results(self.out_path, light_only=True)
+        parts = []
+        for n_solute in rounds:
+            round_df = results_store.read_round(self.out_path, n_solute)
+            updated = self._brought_up_to_date(n_solute, round_df)
+            if updated is not round_df:
+                results_store.write_round(self.out_path, n_solute, updated)
+                self.rounds_written = True  # the combined results file is written again at the end
+            parts.append(results_store.light(updated))
+        return pd.concat(parts, ignore_index=True)
+
+    def _brought_up_to_date(self, n_solute, round_df):
+        """`round_df` as this search would have saved it: measured if it was saved without the relaxation check
+        (e.g. by an older version), and Excluded set from the current `exclude_sliding`. The same object if
+        nothing changed."""
+        if len(round_df) == 0:
+            return round_df
+        if "Flagged_relaxation" not in round_df.columns:
+            checked = self._checked(round_df)
+            if "Flagged_relaxation" in checked.columns:
+                self.log(f"  n_solute={n_solute} was saved without the relaxation check: measured now, "
+                         f"{int(checked['Flagged_relaxation'].sum())} of {len(checked)} relaxations flagged")
+            return checked
+        excluded = round_df["Flagged_relaxation"].eq(True) & self.exclude_sliding
+        if "Excluded" in round_df.columns and round_df["Excluded"].eq(True).equals(excluded):
+            return round_df
+        updated = round_df.copy()
+        updated["Excluded"] = excluded
+        self.log(f"  n_solute={n_solute}: Excluded set again for exclude_sliding={self.exclude_sliding} "
+                 f"({int(excluded.sum())} of {len(updated)} left out)")
+        return updated
+
     def _report_flagged(self, n_solute, round_df):
         """A log line when relaxations of the round slid or changed the undecorated interface."""
         if "Flagged_relaxation" not in round_df.columns or not round_df["Flagged_relaxation"].any():
             return
-        flagged = round_df["Flagged_relaxation"].astype(bool)
+        flagged = round_df["Flagged_relaxation"].eq(True)
         best_flagged = bool(flagged.loc[round_df["Energy"].idxmin()])
         tolerance = self.relaxation_check.tolerance
         self.log(f"  {int(flagged.sum())} of {len(round_df)} relaxations: the grains slid, or the undecorated "
