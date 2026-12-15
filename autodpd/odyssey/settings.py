@@ -30,6 +30,13 @@ class SearchSettings:
     n_solute_min, n_solute_max : optionally pin the range of concentrations of interest.
         n_solute_max REPLACES mu*-based early stopping (the search runs the full range);
         n_solute_min is validated only, since growth always starts from n_solute=1.
+    sliding_tolerance : every relaxation is checked for grains sliding against each other and for changes at the
+        undecorated interface (`autodpd.odyssey.relaxation_check`); one that slid or changed by more than this
+        [A] is flagged (`Flagged_relaxation` column) and counted in the log.
+    exclude_sliding : False (default) only reports flagged relaxations. True leaves them out of what is carried
+        into the next round, of the round's best energy and mu*, of the phase diagram and of DFT verification;
+        they are still calculated and kept in the results (`Excluded` column). The real remedy is usually
+        `run_search(..., fix_grain_interiors=...)`, which stops the grains from sliding.
     """
 
     max_calculations_per_round: int
@@ -39,8 +46,12 @@ class SearchSettings:
     resume_interrupted_round: Union[bool, str] = "ask"
     n_solute_min: Optional[int] = None
     n_solute_max: Optional[int] = None
+    sliding_tolerance: float = 0.5
+    exclude_sliding: bool = False
 
     def __post_init__(self):
+        if not self.sliding_tolerance > 0:
+            raise ValueError(f"sliding_tolerance ({self.sliding_tolerance!r}) must be a positive distance in Angstrom")
         if self.resume_interrupted_round not in (True, False, "ask"):
             raise ValueError(f"resume_interrupted_round ({self.resume_interrupted_round!r}) must be True, "
                              f"False or \"ask\"")

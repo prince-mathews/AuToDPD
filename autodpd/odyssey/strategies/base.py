@@ -8,9 +8,18 @@ subclass `Strategy` and implement the four methods below.
 A round (one n_solute) is a sequence of batches. For each batch the search asks the strategy for a
 `Plan`, runs it through the runner and hands the results back for the next plan. Beam search
 needs one batch per round; a genetic algorithm uses one per generation.
+
+A result can be marked `Excluded` (`SearchSettings.exclude_sliding`): it was calculated, but must not be built
+on. `select`, `end_round`, `reselect` and `restore_from_results` never see such rows; `plan_batch` does, so it
+knows what was calculated already, and builds only on `eligible(round_df)`.
 """
 
 from dataclasses import dataclass, field
+
+
+def eligible(df):
+    """`df` without the rows left out of the search (`Excluded` column, see `SearchSettings.exclude_sliding`)."""
+    return df[~df["Excluded"].astype(bool)] if "Excluded" in df.columns and len(df) else df
 
 
 @dataclass
@@ -96,7 +105,8 @@ class Strategy:
 
     def plan_batch(self, n_solute, batch_index, round_df) -> Plan:
         """The next batch of the round. `round_df` holds the results of the round's earlier batches
-        (empty for the first). Must not return configurations already in `round_df`."""
+        (empty for the first), excluded ones included. Must not return configurations already in `round_df`;
+        builds only on `eligible(round_df)`."""
         raise NotImplementedError
 
     def select(self, round_df, n_solute) -> Selection:

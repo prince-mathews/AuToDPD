@@ -223,7 +223,8 @@ forces, `Site_indices` and `Site_labels`, `n_solute`, and where it came from: `o
 lowest-energy configuration it was grown from), `parent_energy`, `delta_vs_parent`, `selected_as` (`energy`,
 `momentum`, `all` or empty), `round_rank`, `From_cache`, and the time it took (`Run_seconds` on the worker,
 `Turnaround_seconds` from submission to result, which includes waiting behind the other candidates of its queue
-job).
+job). `Grain_slide`, `Pure_interface_change`, `Flagged_relaxation` and `Excluded` come from the check of every
+relaxation (see [Grains that slide](#grains-that-slide)).
 
 ```python
 from autodpd.odyssey.provenance import best_per_n, evolution_table, lineage, takeover_report, plot_occupancy_map
@@ -360,6 +361,26 @@ with the same vacuum, takes the surface energies off, and logs every value. This
 in the primitive cell (e.g. fcc, bcc). For other crystals, or to use your own value, pass
 `ThermoReferences(clean_defect_formation_energy=...)` in eV/A^2.
 
+### Grains that slide
+
+Some interatomic potentials resist the grains sliding past each other far less than DFT does. A relaxation can
+then slide one grain rigidly against the other, and in a periodic cell that also rearranges the undecorated
+interface. Every relaxation is checked for this: `Grain_slide` is how far the grains slid against each other in
+the plane, `Pure_interface_change` how much the undecorated interface changed relative to its grains (both in A).
+Relaxations above `SearchSettings(sliding_tolerance=0.5)` are flagged, and the log counts them every round.
+
+```python
+run_search(..., fix_grain_interiors=12.0)    # fix the atoms farther than 12 A from every interface
+SearchSettings(..., exclude_sliding=True)    # leave flagged relaxations out of the search
+```
+
+- `fix_grain_interiors` fixes the grain interiors in the LAMMPS relaxations, so the grains keep their relative
+  position while both interfaces relax freely. The structure you search must be the clean defect relaxed with the
+  same potential: the fixed atoms then sit where they are in equilibrium, and the clean-defect energy holds as it
+  is. The atoms fixed in each grain are logged. DFT verification relaxes the structures freely.
+- `exclude_sliding=True` leaves flagged relaxations out of what is carried into the next round, of the phase
+  diagram and of DFT verification. They are still calculated and kept in the results (`Excluded`).
+
 ## Package layout
 
 ```
@@ -391,6 +412,7 @@ autodpd/
         round_state.py           the round in progress
         run_lock.py              one kernel per run
         progress.py              round_progress
+        relaxation_check.py      fixed grain interiors, and the check for grains that slide
         provenance.py            lineage and evolution of the best configurations
         logging_utils.py         the progress log
 examples/

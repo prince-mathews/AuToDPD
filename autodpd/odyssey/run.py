@@ -20,6 +20,7 @@ from autodpd.dpd import AutoRange, DefectPhaseDiagram
 from autodpd.odyssey.defect_cell_reduction import _read_structure, _translations, defect_area
 from autodpd.odyssey.logging_utils import Logger
 from autodpd.odyssey.naming import JobNamer
+from autodpd.odyssey.relaxation_check import RelaxationCheck, grain_interior_constraint
 from autodpd.odyssey.search import Search
 from autodpd.odyssey.settings import SearchSettings, ThermoReferences
 from autodpd.odyssey.site_identification import identify_defect_sites
@@ -112,11 +113,30 @@ def _warn_about_copies_along_the_normal(structure, geometry, log, tol=0.05):
         f"autodpd.odyssey.defect_cell_reduction gives the smallest cell")
 
 
+def _check_runner_for_fixed_atoms(runner):
+    """Fixed atoms (`fix_grain_interiors`) work in LAMMPS stages with a fixed cell only: refuses the rest before
+    anything is calculated, with what to change. A runner without `stages` (one of your own) is not checked."""
+    from autodpd.odyssey.lammps_runner import run_lammps_job
+
+    for i, stage in enumerate(getattr(runner, "stages", None) or [], start=1):
+        if stage.job_function is not run_lammps_job:
+            raise ValueError(f"fix_grain_interiors fixes atoms in LAMMPS stages only, but stage {i} runs "
+                             f"{getattr(stage.job_function, '__name__', stage.job_function)}; check the best "
+                             f"configurations with DFT through dft=DftSpec(...), which relaxes them freely")
+        options = stage.job_kwargs.get("minimization_options") or {}
+        if options.get("pressure") is not None:
+            raise ValueError(f"fix_grain_interiors cannot be combined with relaxing the cell (stage {i} has "
+                             f"minimization_options pressure={options['pressure']!r}): the box would be scaled "
+                             f"while the fixed atoms stay put, which strains the grains. Relax the cell of the "
+                             f"clean defect beforehand and search at fixed cell")
+
+
 def run_search(defect_structure, solute, defect_name, runner, *,
                settings: SearchSettings, references: ThermoReferences, strategy, out_path, checkpoint_path,
                log=None, log_path=None, mu_range="auto",
                defect_site_distance_cutoff=5.0,
-               site_kwargs: Optional[dict] = None, interface: Optional[str] = None, dft=None):
+               site_kwargs: Optional[dict] = None, interface: Optional[str] = None, dft=None,
+               fix_grain_interiors: Optional[float] = None):
     """Find the defect sites of `defect_structure`, search for the best solute arrangements and
     return a `SearchResult`.
 
@@ -157,6 +177,15 @@ def run_search(defect_structure, solute, defect_name, runner, *,
         (`autodpd.odyssey.dft_stage.DftSpec`) or a function `make_verifier(namer, sites) -> DftVerifier`.
         The DFT jobs run alongside the search and never hold it up; they are left running at the end unless
         `DftSpec.wait_at_end` is set.
+    fix_grain_interiors : None (default), or a distance [A]: every atom farther than this from all interface
+        planes is fixed in the LAMMPS relaxations (ASE `FixAtoms`, LAMMPS `fix setforce 0 0 0`), so the grains
+        cannot slide against each other while both interfaces relax freely (see
+        `autodpd.odyssey.relaxation_check`). `defect_structure` must be the clean defect relaxed with the same
+        potential, so the fixed atoms sit in equilibrium and `references.energy_clean_defect` holds as it is.
+        DFT verification relaxes the structures freely. The atoms fixed per grain are logged; a distance that
+        fixes no atom of some grain is refused.
+    Every relaxation is checked for grains sliding and changes at the undecorated interface, and flagged above
+    `settings.sliding_tolerance` (see `SearchSettings.exclude_sliding`).
     """
     _check_inputs(defect_structure, solute, mu_range, defect_site_distance_cutoff)
     strategy = strategy_from(strategy)  # fails here, before any set-up, if none or a wrong one is given
@@ -185,6 +214,18 @@ def run_search(defect_structure, solute, defect_name, runner, *,
     log(f"{len(sites)} sites; configurations related by any of the {len(site_permutations)} symmetry "
         f"operations are calculated once")
 
+    relaxation_check = RelaxationCheck(geometry, chosen_interface, defect_site_distance_cutoff,
+                                       settings.sliding_tolerance)
+    search_structure = defect_structure
+    if fix_grain_interiors is not None:
+        fixed, lines = grain_interior_constraint(defect_structure, geometry, fix_grain_interiors)
+        search_structure = defect_structure.copy()
+        search_structure.set_constraint(list(defect_structure.constraints) + [fixed])
+        log(f"Fixed in the LAMMPS relaxations: the {len(fixed.get_indices())} atoms farther than "
+            f"{fix_grain_interiors} A from every interface (fix_grain_interiors)")
+        for line in lines:
+            log(line)
+
     area = defect_area(defect_structure.cell, geometry)  # one interface plane of this cell, for any cell shape
     log(f"Defect area {area:.3f} A^2 (one interface plane of the cell)")
     _warn_about_copies_along_the_normal(defect_structure, geometry, log)
@@ -206,18 +247,22 @@ def run_search(defect_structure, solute, defect_name, runner, *,
                   e_pure=references.energy_clean_defect, area=area,
                   clean_formation_energy=references.clean_defect_formation_energy)
 
-    namer = JobNamer(defect_structure, indices, sites, solute, defect_name)
+    namer = JobNamer(search_structure, indices, sites, solute, defect_name)
     runner = runner.build(namer, log) if hasattr(runner, "build") else runner(namer)
+    if fix_grain_interiors is not None:
+        _check_runner_for_fixed_atoms(runner)
 
     verifier = None
     if dft is not None:
-        verifier = dft.build(namer, list(sites), log) if hasattr(dft, "build") else dft(namer, list(sites))
+        dft_namer = namer if fix_grain_interiors is None else \
+            JobNamer(defect_structure, indices, sites, solute, defect_name)  # DFT relaxes freely
+        verifier = dft.build(dft_namer, list(sites), log) if hasattr(dft, "build") else dft(dft_namer, list(sites))
 
     def search_with(runner, verifier):
         search = Search(sites=sites, site_permutations=site_permutations, runner=runner, dpd=dpd,
                         defect_name=defect_name, settings=settings, references=references, defect_area=area, log=log,
                         out_path=out_path, checkpoint_path=checkpoint_path, strategy=strategy, dft=verifier,
-                        dft_wait_at_end=getattr(dft, "wait_at_end", False))
+                        dft_wait_at_end=getattr(dft, "wait_at_end", False), relaxation_check=relaxation_check)
         search.resume_or_init()
         results = search.run()
         return SearchResult(results=results, dpd=dpd, mu_history=dict(search.mu_history),

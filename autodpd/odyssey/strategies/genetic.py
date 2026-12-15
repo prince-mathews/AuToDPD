@@ -24,7 +24,7 @@ from typing import Optional
 
 import numpy as np
 
-from autodpd.odyssey.strategies.base import Plan, Selection, Strategy
+from autodpd.odyssey.strategies.base import Plan, Selection, Strategy, eligible
 
 _ATTEMPTS_PER_CHILD = 50  # safety valve if the pool of unseen configurations is nearly exhausted
 
@@ -190,8 +190,12 @@ def _fill_randomly(ctx, meta, n_solute, size, seen, rng):
 # -- later generations --------------------------------------------------------------------------
 
 def _children(settings, ctx, round_df, n_solute, size, seen, rng):
-    ranked = round_df.sort_values(["Energy", "Site_indices"]).head(settings.population_size)
+    ranked = eligible(round_df).sort_values(["Energy", "Site_indices"]).head(settings.population_size)
     population = [(tuple(t), e) for t, e in zip(ranked["Site_indices"], ranked["Energy"])]
+    if not population:  # every configuration so far is excluded: nothing to breed from
+        meta = {}
+        _fill_randomly(ctx, meta, n_solute, size, seen, rng)
+        return meta
 
     def pick_parent():
         contenders = rng.integers(len(population), size=min(settings.tournament_size, len(population)))

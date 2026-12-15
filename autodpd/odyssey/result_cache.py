@@ -32,14 +32,17 @@ RESULTS_SUFFIX = ".results.pkl.gz"  # compressed like the results tables
 
 
 def structure_key(structure):
-    """Hash of what defines a calculation's input structure: species, positions and cell (to 1e-6 A) and
-    periodicity. Identical structures give identical keys whatever object type holds them."""
+    """Hash of what defines a calculation's input structure: species, positions and cell (to 1e-6 A),
+    periodicity and constraints (e.g. fixed atoms). Identical structures give identical keys whatever object
+    type holds them; a structure without constraints has the key it had before constraints were part of it."""
     digest = hashlib.sha256()
     digest.update(np.asarray(structure.numbers, dtype=np.int64).tobytes())
     for array in (structure.positions, np.asarray(structure.cell)):
         # + 0.0 turns -0.0 into 0.0, which would otherwise hash differently
         digest.update((np.round(np.asarray(array, dtype=float), 6) + 0.0).tobytes())
     digest.update(np.asarray(structure.pbc, dtype=bool).tobytes())
+    for constraint in getattr(structure, "constraints", None) or []:
+        digest.update(json.dumps(_canonical(constraint.todict()), sort_keys=True).encode())
     return digest.hexdigest()
 
 
