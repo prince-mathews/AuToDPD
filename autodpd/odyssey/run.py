@@ -20,7 +20,7 @@ from autodpd.dpd import AutoRange, DefectPhaseDiagram
 from autodpd.odyssey.defect_cell_reduction import _read_structure, _translations, defect_area
 from autodpd.odyssey.logging_utils import Logger
 from autodpd.odyssey.naming import JobNamer
-from autodpd.odyssey.relaxation_check import grain_interior_constraint
+from autodpd.odyssey.relaxation_check import RelaxationCheck, grain_interior_constraint
 from autodpd.odyssey.search import Search
 from autodpd.odyssey.settings import SearchSettings, ThermoReferences
 from autodpd.odyssey.site_identification import identify_defect_sites
@@ -184,6 +184,8 @@ def run_search(defect_structure, solute, defect_name, runner, *,
         potential, so the fixed atoms sit in equilibrium and `references.energy_clean_defect` holds as it is.
         DFT verification relaxes the structures freely. The atoms fixed per grain are logged; a distance that
         fixes no atom of some grain is refused.
+    Every relaxation is checked for grains sliding and changes at the undecorated interface, and flagged above
+    `settings.sliding_tolerance` (see `SearchSettings.exclude_sliding`).
     """
     _check_inputs(defect_structure, solute, mu_range, defect_site_distance_cutoff)
     strategy = strategy_from(strategy)  # fails here, before any set-up, if none or a wrong one is given
@@ -212,6 +214,8 @@ def run_search(defect_structure, solute, defect_name, runner, *,
     log(f"{len(sites)} sites; configurations related by any of the {len(site_permutations)} symmetry "
         f"operations are calculated once")
 
+    relaxation_check = RelaxationCheck(geometry, chosen_interface, defect_site_distance_cutoff,
+                                       settings.sliding_tolerance)
     search_structure = defect_structure
     if fix_grain_interiors is not None:
         fixed, lines = grain_interior_constraint(defect_structure, geometry, fix_grain_interiors)
@@ -258,7 +262,7 @@ def run_search(defect_structure, solute, defect_name, runner, *,
         search = Search(sites=sites, site_permutations=site_permutations, runner=runner, dpd=dpd,
                         defect_name=defect_name, settings=settings, references=references, defect_area=area, log=log,
                         out_path=out_path, checkpoint_path=checkpoint_path, strategy=strategy, dft=verifier,
-                        dft_wait_at_end=getattr(dft, "wait_at_end", False))
+                        dft_wait_at_end=getattr(dft, "wait_at_end", False), relaxation_check=relaxation_check)
         search.resume_or_init()
         results = search.run()
         return SearchResult(results=results, dpd=dpd, mu_history=dict(search.mu_history),

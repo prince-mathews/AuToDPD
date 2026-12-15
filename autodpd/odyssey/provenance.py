@@ -22,6 +22,8 @@ path to it.
 
 import pandas as pd
 
+from autodpd.odyssey.strategies.base import eligible
+
 
 def _key(config):
     return tuple(sorted(config))
@@ -42,9 +44,9 @@ def site_labels(df):
 
 def best_per_n(df):
     """Lowest-energy configuration at each n_solute -- the phases that go into the
-    defect phase diagram."""
+    defect phase diagram. Configurations left out of the search (`Excluded`) are skipped."""
     rows = []
-    for n_solute, group in df.groupby("n_solute"):
+    for n_solute, group in eligible(df).groupby("n_solute"):
         best = min(group.itertuples(index=False), key=lambda r: (r.Energy, r.Site_indices))
         rows.append({"n_solute": n_solute, "Site_indices": best.Site_indices,
                      "Site_labels": best.Site_labels, "Energy": best.Energy})
@@ -61,6 +63,7 @@ def dpd_structures(out_path, dpd=None, temperature=0, stable_only=False):
     `SearchResult.dpd`) also Stable (on the lowest-energy envelope at `temperature` within the diagram's
     chemical potential range) and Stable_from, Stable_to (that range [eV], NaN if not stable);
     `stable_only=True` keeps only the stable ones. The clean defect is not included: it is not in the results.
+    Configurations left out of the search (`Excluded`) are skipped, as the search skipped them.
     """
     from autodpd.odyssey.results_store import load_results, read_round, saved_rounds
 
@@ -72,7 +75,7 @@ def dpd_structures(out_path, dpd=None, temperature=0, stable_only=False):
     for table in tables:
         if table is None or len(table) == 0:
             continue
-        for n_solute, group in table.groupby("n_solute"):
+        for n_solute, group in eligible(table).groupby("n_solute"):
             best = min(group.itertuples(index=False), key=lambda r: (r.Energy, r.Site_indices))._asdict()
             rows.append({"Phase": f"n={n_solute}", "n_solute": n_solute, "Energy": best["Energy"],
                          "Site_labels": best["Site_labels"], "Site_indices": best["Site_indices"],

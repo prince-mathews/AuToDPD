@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from autodpd.dpd import effective_chemical_potential
 from autodpd.odyssey.stopping import has_stopped
-from autodpd.odyssey.strategies.base import Selection
+from autodpd.odyssey.strategies.base import Selection, eligible
 
 
 def add_provenance(round_df, meta):
@@ -49,7 +49,7 @@ def record_selection(round_df, round_df_sorted, kept_df, momentum_picks):
 @dataclass
 class RoundConclusion:
     """round_df : the round's results with provenance and selection columns, in the input order.
-    round_df_sorted : the same, sorted by energy.
+    round_df_sorted : the same without the excluded rows, sorted by energy.
     selection : what the strategy kept.
     best_energy, mu_star : lowest energy of the round and the mu* it gives.
     mu_history : mu* per n_solute including this round (a new dict).
@@ -78,12 +78,19 @@ def conclude_round(strategy, round_df, meta, n_solute, mu_history, *, energy_cle
         mu* stops the search are parents chosen for a next round: a run continued from here chooses them
         from the results instead (`Strategy.reselect`).
 
+    Rows marked `Excluded` (see `SearchSettings.exclude_sliding`) stay in the round's table but are left out of
+    everything else: the best energy, mu*, the selection and the strategy's state. The round must have at least
+    one row that is not excluded.
+
     Updates the strategy's own state (`strategy.end_round`), as the checkpoint has to store it.
     """
     round_df = round_df.copy()
     add_provenance(round_df, meta)
 
-    round_df_sorted = round_df.sort_values("Energy").reset_index(drop=True)
+    all_sorted = round_df.sort_values("Energy").reset_index(drop=True)
+    round_df_sorted = eligible(all_sorted).reset_index(drop=True)
+    if len(round_df_sorted) == 0:
+        raise ValueError(f"every configuration of n_solute={n_solute} is excluded; nothing is left to conclude from")
     best_energy = round_df_sorted["Energy"].iloc[0]
     mu_star = effective_chemical_potential(best_energy, energy_clean_defect, n_solute, mu_host, mu_solute_bulk)
     new_history = {**mu_history, n_solute: mu_star}
@@ -97,12 +104,12 @@ def conclude_round(strategy, round_df, meta, n_solute, mu_history, *, energy_cle
         selection = strategy.select(round_df_sorted, n_solute)
     messages = [f"  {message}" for message in selection.messages]
 
-    record_selection(round_df, round_df_sorted, selection.kept, selection.momentum_picks)
+    record_selection(round_df, all_sorted, selection.kept, selection.momentum_picks)
     best_row = round_df_sorted.iloc[0]
     messages.append(f"  provenance: {round_df['origin'].value_counts().to_dict()}; best configuration "
                     f"{best_row['Site_indices']} came from parent {best_row['parent']}")
 
-    strategy.end_round(round_df, selection, n_solute)
+    strategy.end_round(eligible(round_df), selection, n_solute)
 
     return RoundConclusion(round_df=round_df, round_df_sorted=round_df_sorted, selection=selection,
                            best_energy=best_energy, mu_star=mu_star, mu_history=new_history, stop=stop,

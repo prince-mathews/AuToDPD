@@ -41,12 +41,13 @@ from autodpd.odyssey.settings import SearchSettings, ThermoReferences
 from autodpd.odyssey.sites import canonicalize, check_permutations
 from autodpd.odyssey.stopping import update_progress_plot
 from autodpd.odyssey.strategies import Plan, SearchContext, strategy_from
+from autodpd.odyssey.strategies.base import eligible
 
 
 class Search:
     def __init__(self, *, sites, site_permutations=None, runner, dpd, defect_name,
                  settings: SearchSettings, references: ThermoReferences, defect_area,
-                 log, out_path, checkpoint_path, strategy, dft=None, dft_wait_at_end=False):
+                 log, out_path, checkpoint_path, strategy, dft=None, dft_wait_at_end=False, relaxation_check=None):
         """The round loop that `autodpd.odyssey.run.run_search` sets up and runs; call `run_search`, which
         prepares everything given here from the defect structure.
 
@@ -63,6 +64,10 @@ class Search:
         dft : optional `autodpd.odyssey.dft_stage.DftVerifier`. After every round it is given that round's
             best configurations and asked to move its DFT jobs along (it never blocks the search); with
             `dft_wait_at_end` the search also waits for all DFT jobs once the last round is done.
+        relaxation_check : optional `autodpd.odyssey.relaxation_check.RelaxationCheck`. Every result is measured
+            for grains sliding and changes at the undecorated interface as it arrives (columns Grain_slide,
+            Pure_interface_change, Flagged_relaxation, Excluded); with `settings.exclude_sliding` the flagged
+            ones are left out of the search (see `SearchSettings`).
         """
         if site_permutations is None:
             raise TypeError("Search needs site_permutations (the symmetry of the sites): "
@@ -107,6 +112,10 @@ class Search:
         self.resume_interrupted_round = settings.resume_interrupted_round
         self.dft = dft
         self.dft_wait_at_end = dft_wait_at_end
+        self.relaxation_check = relaxation_check
+        self.exclude_sliding = settings.exclude_sliding
+        if self.exclude_sliding and relaxation_check is None:
+            raise ValueError("settings.exclude_sliding needs a relaxation_check to find the configurations to exclude")
 
         self.mu_history = {}
         # the light columns of every round (see autodpd.odyssey.results_store); the full tables are on disk
@@ -160,11 +169,11 @@ class Search:
                 f"new search.")
         self.all_round_dfs = [prior_df] if len(prior_df) else []
         completed = prior_df[prior_df["n_solute"] < self.start_n_solute] if len(prior_df) else prior_df
-        self.strategy.restore_from_results(completed)
+        self.strategy.restore_from_results(eligible(completed))
 
         last_added = None
         for n_prev in range(1, self.start_n_solute):
-            prev_round = prior_df[prior_df["n_solute"] == n_prev].sort_values("Energy")
+            prev_round = eligible(prior_df[prior_df["n_solute"] == n_prev]).sort_values("Energy")
             if len(prev_round) == 0:
                 continue
             best_row = prev_round.iloc[0]
@@ -309,18 +318,21 @@ class Search:
                      f"checkpoint carries forward")
             return False
         round_df = prior_df[in_round]
-        round_df_sorted = round_df.sort_values("Energy").reset_index(drop=True)  # as when the round ended
+        all_sorted = round_df.sort_values("Energy").reset_index(drop=True)  # as when the round ended
+        round_df_sorted = eligible(all_sorted).reset_index(drop=True)
+        if len(round_df_sorted) == 0:
+            return False
         selection = self.strategy.reselect(round_df_sorted, last_n_solute)
         if selection is None:
             return False
         for message in selection.messages:
             self.log(f"  {message}")
         updated = round_df.copy()
-        record_selection(updated, round_df_sorted, selection.kept, selection.momentum_picks)
+        record_selection(updated, all_sorted, selection.kept, selection.momentum_picks)
         prior_df.loc[in_round, "selected_as"] = updated["selected_as"]
         if last_n_solute in results_store.saved_rounds(self.out_path):  # the round file records the choice too
             full = results_store.read_round(self.out_path, last_n_solute)
-            record_selection(full, round_df_sorted, selection.kept, selection.momentum_picks)
+            record_selection(full, all_sorted, selection.kept, selection.momentum_picks)
             results_store.write_round(self.out_path, last_n_solute, full)
             self.rounds_written = True
         return True
@@ -334,6 +346,31 @@ class Search:
             except OSError as error:
                 self.log(f"  WARNING: could not save a result mid-round ({error}); it is still kept in memory")
         return remember
+
+    def _checked(self, part):
+        """`part` of a round's results with the relaxation check's columns, if there is a check."""
+        if self.relaxation_check is None or len(part) == 0 or "Final_structure" not in part.columns:
+            return part
+        part = self.relaxation_check.add_columns(part)
+        part["Excluded"] = part["Flagged_relaxation"] & self.exclude_sliding
+        return part
+
+    def _report_flagged(self, n_solute, round_df):
+        """A log line when relaxations of the round slid or changed the undecorated interface."""
+        if "Flagged_relaxation" not in round_df.columns or not round_df["Flagged_relaxation"].any():
+            return
+        flagged = round_df["Flagged_relaxation"].astype(bool)
+        best_flagged = bool(flagged.loc[round_df["Energy"].idxmin()])
+        tolerance = self.relaxation_check.tolerance
+        self.log(f"  {int(flagged.sum())} of {len(round_df)} relaxations: the grains slid, or the undecorated "
+                 f"interface changed, by more than {tolerance} A (largest slide {round_df['Grain_slide'].max():.2f} A, "
+                 f"largest change {round_df['Pure_interface_change'].max():.2f} A)"
+                 + ("; the lowest energy is one of them" if best_flagged else ""))
+        if self.exclude_sliding:
+            self.log(f"  they are left out of the selection, the phase diagram and DFT (exclude_sliding)")
+        else:
+            self.log(f"  they stay in the search; run_search(..., fix_grain_interiors=...) stops the grains from "
+                     f"sliding, SearchSettings(exclude_sliding=True) leaves such relaxations out")
 
     def _run_round(self, n_solute):
         """Runs one round of the search: the strategy's batches one after another, then selection.
@@ -367,8 +404,8 @@ class Search:
             self.round_state.start(n_solute, {"sites": list(self.sites), "batches": [], "candidates": []})
         n_frozen = len(batches)
 
-        done = {tuple(row["Site_indices"]) for row in restored}
-        parts = [pd.DataFrame(restored)] if restored else []
+        done = {tuple(sorted(row["Site_indices"])) for row in restored}
+        parts = [self._checked(pd.DataFrame(restored))] if restored else []
         meta = {}  # candidate -> provenance, over all batches
         submitted, status_by_name, job_name_map = [], {}, {}
         batch_index = 0
@@ -392,6 +429,9 @@ class Search:
                          f"{len(plan.candidates)} candidates already have results, submitting the other "
                          f"{len(remaining)} (to start this round over, delete "
                          f"{self.round_state.plan_path} and {self.round_state.results_path})")
+            elif len(remaining) < len(plan.candidates):  # e.g. proposed again after it was excluded
+                self.log(f"  {len(plan.candidates) - len(remaining)} of the {len(plan.candidates)} candidates were "
+                         f"already calculated in this round; not calculated again")
 
             if remaining:
                 futures = self.runner.submit(remaining, n_solute)
@@ -399,8 +439,9 @@ class Search:
                     remaining, n_solute, futures, poll_interval=self.poll_interval, max_restarts=self.max_restarts,
                     on_result=self._remember_result(n_solute),
                 )
-                parts.append(self.runner.extract_round_results(remaining, n_solute, batch_status, batch_names,
-                                                                self.sites))
+                parts.append(self._checked(self.runner.extract_round_results(remaining, n_solute, batch_status,
+                                                                             batch_names, self.sites)))
+                done.update(tuple(sorted(c)) for c in remaining)
                 submitted += remaining
                 status_by_name.update(batch_status)
                 job_name_map.update(batch_names)
@@ -413,6 +454,12 @@ class Search:
         if len(round_df) == 0:
             self._save_round(n_solute, round_df)
             self.log(f"no configurations finished at n_solute={n_solute} -- stopping the search")
+            return False
+        self._report_flagged(n_solute, round_df)
+        if len(eligible(round_df)) == 0:
+            self._save_round(n_solute, round_df)
+            self.log(f"every configuration of n_solute={n_solute} was excluded (exclude_sliding) -- stopping the "
+                     f"search; fix_grain_interiors stops the grains from sliding")
             return False
 
         conclusion = conclude_round(
@@ -436,7 +483,7 @@ class Search:
         # results and checkpoint are on disk, so the runner may now delete finished jobs (keep_jobs=False)
         self.runner.cleanup_round(submitted, status_by_name, job_name_map)
         if self.dft is not None:
-            self.dft.add_round(conclusion.round_df, n_solute)
+            self.dft.add_round(eligible(conclusion.round_df), n_solute)
             self.dft.step()
 
         update_progress_plot(self.mu_history, self.stop_after_n_positive_mu_star, self.defect_name)
