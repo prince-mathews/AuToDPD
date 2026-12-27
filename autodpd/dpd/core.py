@@ -4,7 +4,6 @@ import numpy as np
 import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
-from matplotlib.lines import Line2D
 import warnings
 
 # where the phase boundary labels go: height in axes fraction and vertical alignment
@@ -297,6 +296,7 @@ class DefectPhaseDiagram:
 
         # Internal storage
         self.phases = []
+        self.intermetallics = []  # bulk phases drawn as vertical lines (add_intermetallic)
         self._energies = None  # Cached: shape (n_phases, n_temps, 2), at the ends of _calc_range
         # the range the stable phases are traced over: the given one until the energies are computed (see
         # _compute_energies)
@@ -358,9 +358,9 @@ class DefectPhaseDiagram:
             ``clean_formation_energy`` [eV/Å²]; it replaces the first term.
 
         **Both interfaces decorated** (``e_pure=None``):
-            Both interfaces are identically decorated. ``n_solute`` and
-            ``n_total`` should be the per-interface counts (i.e. half the
-            supercell values). Formation energy per interface:
+            Both interfaces are identically decorated. ``n_solute``,
+            ``n_total`` and ``e_alloy`` are per interface, i.e. half the
+            supercell's values. Formation energy per interface:
 
             .. code-block:: none
 
@@ -381,7 +381,8 @@ class DefectPhaseDiagram:
             DFT total energy of the decorated supercell [eV]. Supply a scalar
             for a temperature-independent value or an array of length
             ``len(temperatures)`` for temperature-dependent energies (e.g.
-            from free-energy corrections).
+            from free-energy corrections). For the both-decorated case this
+            is half the supercell's energy, like ``n_total``.
         area : float
             Cross-sectional area of one defect interface [Å²] used for energy
             normalisation.
@@ -428,7 +429,7 @@ class DefectPhaseDiagram:
         Both interfaces decorated (no pure reference needed):
 
         >>> dpd.add_phase('Phase III', n_solute=1, n_total=48,
-        ...               e_alloy=-400.1, area=120.0)
+        ...               e_alloy=-401.7 / 2, area=120.0)
         """
         e_alloy = np.atleast_1d(e_alloy)
 
@@ -499,6 +500,45 @@ class DefectPhaseDiagram:
             'clean_formation_energy': clean_formation_energy,  # None: from e_pure (two equivalent interfaces)
         })
         self._energies = None  # Invalidate cache
+
+    def add_intermetallic(self, label, mu_solute):
+        """
+        Mark the chemical potential at which a bulk intermetallic phase takes up the solute.
+
+        Drawn as a vertical line at ``mu_solute - mu_solute_bulk``. A defect phase that is stable only to
+        the right of the lowest such line is metastable against that bulk phase: it can still
+        form where the bulk phase does not nucleate. The defect phases and their boundaries are
+        not changed; with ``mu_solute='auto'`` the range is widened to show the line.
+
+        Parameters
+        ----------
+        label : str
+            Name of the bulk phase, e.g. ``'Ni3Nb'``.
+        mu_solute : float or array-like
+            Chemical potential of the solute in the bulk phase [eV], on the same energy scale as
+            ``mu_solute_bulk``; scalar or one value per temperature. For a compound
+            with x host and y solute atoms and total energy E per formula unit, next to
+            the bulk host, it is ``(E - x * mu_host) / y``.
+
+        Raises
+        ------
+        ValueError
+            If ``mu_solute`` is not finite, or ``label`` is already used with another value.
+        """
+        mu_solute = np.atleast_1d(np.asarray(mu_solute, dtype=float))
+        if mu_solute.shape not in ((1,), (len(self.temperatures),)) or not np.all(np.isfinite(mu_solute)):
+            raise ValueError(f"mu_solute of '{label}' must be a finite number, or one per temperature; got {mu_solute}")
+        for known in self.intermetallics:
+            if known['label'] == label:
+                if known['mu_solute'].shape == mu_solute.shape and np.allclose(known['mu_solute'], mu_solute):
+                    return
+                raise ValueError(f"the intermetallic '{label}' is already in the diagram with another mu_solute")
+        self.intermetallics.append({'label': label, 'mu_solute': mu_solute})
+        self._energies = None  # the automatic range may change
+
+    def _intermetallic_positions(self, intermetallic):
+        """Δμ_solute [eV] of the intermetallic's line at every temperature."""
+        return np.broadcast_to(intermetallic['mu_solute'] - self.mu_solute_bulk, (len(self.temperatures),))
 
     def get_stable_phases(self, energies_at_t):
         """
@@ -675,7 +715,8 @@ class DefectPhaseDiagram:
         formation energy line and below by the minimum formation energy.
         Unstable phases are shown as faint dashed lines for reference.
         Vertical dotted lines mark the chemical potentials at which the
-        stable phase changes, with the μ value annotated.
+        stable phase changes, with the μ value annotated. Red vertical lines mark
+        the bulk intermetallics added with :meth:`add_intermetallic`.
 
         Parameters
         ----------
@@ -820,6 +861,16 @@ class DefectPhaseDiagram:
                                   alpha=0.7, pad=1.5),
                     ))
 
+        # Bulk intermetallics — vertical lines at the chemical potential where each forms
+        line_styles = ['-.', ':', (0, (5, 1)), (0, (3, 1, 1, 1, 1, 1))]
+        intermetallic_handles = []
+        for i, phase in enumerate(self.intermetallics):
+            mu = float(self._intermetallic_positions(phase)[t_idx])
+            if x_min <= mu <= x_max:
+                intermetallic_handles.append(ax.axvline(
+                    mu, color='crimson', ls=line_styles[i % len(line_styles)], lw=linewidth,
+                    label=f"{phase['label']} (bulk), $\\Delta\\mu$ = {mu:.3f} eV"))
+
         ax.set_xlabel(self.xlabel, fontsize=fontsize)
         ax.set_ylabel(self.ylabel, fontsize=fontsize)
         ax.tick_params(axis='both', labelsize=fontsize)
@@ -828,12 +879,16 @@ class DefectPhaseDiagram:
 
         if legend:
             handles, names = ax.get_legend_handles_labels()
+            bulk = {line.get_label() for line in intermetallic_handles}
+            handles, names = zip(*[(h, name) for h, name in zip(handles, names) if name not in bulk])
             # in the order the phases were added (by concentration, as a search adds them), not the
             # drawing order, which puts the phases that are never stable first
             entries = sorted(zip(handles, names), key=lambda entry: self.labels.index(entry[1]))
             handles, names = [h for h, _ in entries], [name for _, name in entries]
             if solute_excess:
                 names = [self._with_solute_excess(name) for name in names]
+            handles += intermetallic_handles  # after the defect phases
+            names += [line.get_label() for line in intermetallic_handles]
             ax.legend(handles, names, fontsize=fontsize - 2, loc='upper left',
                       bbox_to_anchor=(1, 1))
 
@@ -892,8 +947,9 @@ class DefectPhaseDiagram:
                          - n(\\mu_{\\rm bulk} + \\Delta\\mu_{\\rm solute})}
                         {A}
 
-        In both cases :math:`N`, :math:`n`, and :math:`A` are per-interface
-        quantities.
+        :math:`n` and :math:`A` are per interface in both cases. With both
+        interfaces decorated, :math:`N` and :math:`E_{\\rm alloy}` are too, i.e.
+        half the supercell's.
 
         Raises
         ------
@@ -935,8 +991,8 @@ class DefectPhaseDiagram:
     def _auto_mu_range(self, auto_range):
         """
         The range ``auto_range`` gives for these phases (see :class:`AutoRange`). At every temperature
-        the boundaries of the lower envelope over all chemical potentials are collected, so the range
-        covers all of them.
+        the boundaries of the lower envelope over all chemical potentials are collected, and the lines of
+        the intermetallics, so the range covers all of them.
         """
         e = self._formation_energies(np.array([0.0, 1.0]))  # two points fix each line
         intercepts, slopes = e[:, :, 0], e[:, :, 1] - e[:, :, 0]
@@ -945,6 +1001,7 @@ class DefectPhaseDiagram:
             for t in range(e.shape[1])
             for b in lower_envelope_breakpoints(intercepts[:, t], slopes[:, t])
         ]
+        boundaries += [float(x) for phase in self.intermetallics for x in self._intermetallic_positions(phase)]
         return np.array(auto_range.limits(boundaries))
 
     def _formation_energies(self, mu_points):

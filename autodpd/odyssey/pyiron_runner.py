@@ -93,6 +93,7 @@ from tqdm.auto import tqdm as progress_bar
 from autodpd.odyssey.logging_utils import Logger
 from autodpd.odyssey.result_cache import ResultCache, describe_setup, structure_key
 from autodpd.odyssey.run_lock import RunLock
+from autodpd.odyssey.search_identity import DifferentCalculationError
 from autodpd.odyssey.slurm_queue import SlurmQueue, refusal_reason
 
 
@@ -179,6 +180,9 @@ class Stage:
     job_function : top-level, picklable `fn(project_path, job_name, structure, cores,
         **job_kwargs) -> status string`. A function defined in a notebook works too if it
         imports everything it uses inside its own body (it is sent to the worker by value).
+        If it has an attribute `check_finished_job(job, structure, **job_kwargs)`, that is called before a
+        finished job already in the project is reused, and raises `DifferentCalculationError` if it was another
+        calculation (see `run_lammps_job`).
     job_kwargs : keyword arguments handed to job_function unchanged (potential, commands, ...).
     resource_dict : optional per-stage resources (e.g. {"partition": "cpu", "cores": 32,
         "run_time_max": 7200}), layered over the runner's resource_dict for this stage only.
@@ -427,7 +431,11 @@ def _run_stage_here(job_function, project_path, job_name, structure, cores, job_
             final = Project(final_project_path)
             existing = final.inspect(job_name)
             if existing is not None and existing.status == "finished":
-                return "finished", parse_job(final.load(job_name)), None
+                job = final.load(job_name)
+                check = getattr(job_function, "check_finished_job", None)
+                if check is not None:
+                    check(job, structure, **job_kwargs)
+                return "finished", parse_job(job), None
         if private_database:  # the database is new, so files of this job here are from an attempt that crashed
             delete_job_directly(Project(project_path), job_name)
         else:
@@ -1511,6 +1519,8 @@ class PyironRunner:
                         continue
                     jn = job_name_map[c]
                     error = fut.exception()
+                    if isinstance(error, DifferentCalculationError):  # the same for every restart: stop here
+                        raise error
                     if isinstance(error, JobEndedBeforeItStarted):  # not its failure: queued again, not counted
                         pending[c] = self.restart(c, n_solute)
                         continue

@@ -551,3 +551,62 @@ def test_the_result_gives_the_structures_of_the_diagram_s_phases(tmp_path, monke
     assert list(table["Phase"]) == ["n=1", "n=2"]
     assert list(table["Energy"]) == [-2.0, -3.5]
     assert {"Stable", "Stable_from", "Stable_to", "Final_structure"} <= set(table.columns)
+
+
+# -- bulk intermetallics, and which search the files belong to -----------------------------------------
+
+def test_the_chemical_potential_of_an_intermetallic_follows_from_its_energy():
+    from autodpd.odyssey.settings import Intermetallic
+
+    # Ni3Nb: 4 atoms at -7 eV are -28 eV; 3 Ni at -5.5 take -16.5, which leaves -11.5 for Nb
+    assert Intermetallic("Ni3Nb", energy_per_atom=-7.0).solute_chemical_potential("Nb", {"Ni"}, -5.5) == \
+        pytest.approx(-11.5)
+    # a phase without formation energy, 6 Ni at -5.5 and 7 Nb at -10: exactly the bulk solute
+    assert Intermetallic("Ni6Nb7", energy_per_atom=(6 * -5.5 + 7 * -10.0) / 13).solute_chemical_potential(
+        "Nb", {"Ni"}, -5.5) == pytest.approx(-10.0)
+    assert Intermetallic("delta phase", mu_solute=-10.4).solute_chemical_potential("Nb", {"Ni"}, -5.5) == -10.4
+
+
+@pytest.mark.parametrize("name", ["Ni3Mo", "Nb", "Co3Nb", "Ni2CrNb", "delta phase"])
+def test_an_intermetallic_that_is_not_host_and_solute_is_rejected(name):
+    from autodpd.odyssey.settings import Intermetallic
+
+    with pytest.raises(ValueError, match="Intermetallic"):
+        Intermetallic(name, energy_per_atom=-7.0).solute_chemical_potential("Nb", {"Ni"}, -5.5)
+
+
+@pytest.mark.parametrize("values", [{}, {"energy_per_atom": -7.0, "mu_solute": -10.0}, {"mu_solute": float("nan")}])
+def test_an_intermetallic_needs_exactly_one_finite_value(values):
+    from autodpd.odyssey.settings import Intermetallic
+
+    with pytest.raises(ValueError, match="only one"):
+        Intermetallic("Ni3Nb", **values)
+
+
+def _run_with(tmp_path, runner, solute="Nb", log=lambda m: None, intermetallics=None, **settings):
+    return run_search(
+        read(POSCAR), solute, "S9_test", lambda namer: runner, strategy=BEAM, interface="0", log=log,
+        settings=SearchSettings(max_calculations_per_round=50, **settings),
+        references=ThermoReferences(energy_clean_defect=0.0, n_atoms_cell=106, mu_host=-5.5, mu_solute_bulk=-10.0,
+                                    intermetallics=intermetallics),
+        out_path=str(tmp_path / "results.pkl.gz"), checkpoint_path=str(tmp_path / "checkpoint.pkl"))
+
+
+def test_run_search_marks_the_intermetallics_and_searches_as_without_them(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    messages, histories = [], []
+    for name, intermetallics in (("a", None), ("b", [{"name": "Ni3Nb", "energy_per_atom": -7.0}])):  # plain data
+        (tmp_path / name).mkdir()
+        runner = FakeRunner({}, default_energy=-4.0)  # mu* = -4 / n + 4.5: positive from the first round on
+        result = _run_with(tmp_path / name, runner, log=messages.append, intermetallics=intermetallics)
+        histories.append((runner.rounds_run, result.mu_history))
+    assert histories[0] == histories[1] and histories[0][0] == [1, 2, 3]
+    assert [(i["label"], i["mu_solute"].tolist()) for i in result.dpd.intermetallics] == [("Ni3Nb", [-11.5])]
+    assert any("Intermetallic Ni3Nb" in m and "-1.500 eV" in m and "metastable" in m for m in messages)
+
+
+def test_run_search_refuses_the_files_of_a_run_with_another_solute(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _run_with(tmp_path, FakeRunner({}), n_solute_max=1)
+    with pytest.raises(ValueError, match=r"Nb, now Mo"):
+        _run_with(tmp_path, FakeRunner({}), solute="Mo", n_solute_max=2)

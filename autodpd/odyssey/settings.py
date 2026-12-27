@@ -10,8 +10,11 @@ Settings of the algorithm itself live with the strategy: `BeamSearchSettings` or
 (`autodpd.odyssey.strategies`), passed to the search as `strategy=`.
 """
 
+import math
 from dataclasses import dataclass
 from typing import Optional, Union
+
+from ase.formula import Formula
 
 @dataclass
 class SearchSettings:
@@ -88,6 +91,47 @@ class DftSettings:
 
 
 @dataclass
+class Intermetallic:
+    """A bulk intermetallic phase that competes with the defect for the solute, to be marked in the phase diagram.
+    Give one of:
+
+    energy_per_atom : its energy per atom [eV], calculated like `mu_host` and `mu_solute_bulk` (same potential or
+        DFT settings). `name` is then its formula, e.g. "Ni3Nb", and the solute's chemical potential follows
+        for the phase in equilibrium with the bulk host.
+    mu_solute : the solute's chemical potential in it [eV], on the same scale as `mu_solute_bulk` (absolute, not
+        relative to it); `name` can then be any text.
+    """
+
+    name: str
+    energy_per_atom: Optional[float] = None
+    mu_solute: Optional[float] = None
+
+    def __post_init__(self):
+        given = [v for v in (self.energy_per_atom, self.mu_solute) if v is not None]
+        if len(given) != 1 or not math.isfinite(given[0]):
+            raise ValueError(f"Intermetallic {self.name!r}: give a finite energy_per_atom or mu_solute, and only one")
+
+    def solute_chemical_potential(self, solute, hosts, mu_host):
+        """The solute's chemical potential in this phase [eV]. For a compound H_x S_y with energy E per formula
+        unit, next to the bulk host: E = x mu_host + y mu_solute.
+
+        hosts : the elements of the host (those of the defect structure)."""
+        if self.mu_solute is not None:
+            return self.mu_solute
+        try:
+            counts = Formula(self.name).count()
+        except ValueError as error:
+            raise ValueError(f"Intermetallic {self.name!r}: with energy_per_atom the name must be its formula, e.g. "
+                             f"'Ni3Nb'") from error
+        others = [element for element in counts if element != solute]
+        if solute not in counts or len(others) != 1 or others[0] not in hosts:
+            raise ValueError(f"Intermetallic {self.name!r}: the formula must hold the solute {solute} and one host "
+                             f"element ({', '.join(sorted(hosts))}). For another phase, give mu_solute instead")
+        n_host, n_solute = counts[others[0]], counts[solute]
+        return ((n_host + n_solute) * self.energy_per_atom - n_host * mu_host) / n_solute
+
+
+@dataclass
 class ThermoReferences:
     """
     energy_clean_defect : energy of the clean (undecorated) defect cell, scaled to the simulated cell.
@@ -97,6 +141,9 @@ class ThermoReferences:
         None (default) for a cell of two equivalent interfaces, where it follows from energy_clean_defect.
         `run_search` works it out for other cells (see "Cells with vacuum" in the README) and uses a value
         given instead.
+    intermetallics : optional list of `Intermetallic`s, marked in the phase diagram at the chemical potential where
+        each forms. Defect phases stable only above the lowest one are metastable against it. The search does not
+        use them: it still stops on mu* relative to the solute's own bulk (`stop_after_n_positive_mu_star`).
 
     The defect area is not given: `run_search` computes it from the cell (`defect_cell_reduction.defect_area`).
     """
@@ -106,3 +153,8 @@ class ThermoReferences:
     mu_host: float
     mu_solute_bulk: float
     clean_defect_formation_energy: Optional[float] = None
+    intermetallics: Optional[list] = None
+
+    def __post_init__(self):
+        # plain data (e.g. after a JSON round trip) is accepted too
+        self.intermetallics = [Intermetallic(**i) if isinstance(i, dict) else i for i in self.intermetallics or []]

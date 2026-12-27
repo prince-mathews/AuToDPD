@@ -826,3 +826,106 @@ def test_dft_wait_at_end_waits_for_the_dft_jobs_after_the_last_round(tmp_path, m
     _make_search(tmp_path, FakeRunner(energy_by_n_solute={}), n_sites=3, n_solute_max=1, dft=dft,
                  dft_wait_at_end=True).run()
     assert dft.calls[-1] == "wait"
+
+
+# -- which search a checkpoint belongs to, and runs started again ------------------------------------
+
+def _identity(solute="Nb"):
+    from ase.build import bulk
+
+    from autodpd.odyssey.search_identity import search_identity
+
+    return search_identity(solute, bulk("Ni", cubic=True), object())
+
+
+def _search_for(tmp_path, runner, solute="Nb", **kwargs):
+    search = _make_search(tmp_path, runner, **kwargs)
+    search.identity = None if solute is None else _identity(solute)
+    search.messages = []
+    search.log = search.messages.append
+    return search
+
+
+def test_a_checkpoint_of_another_solute_is_refused_and_left_as_it_is(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _search_for(tmp_path, FakeRunner({}), n_solute_max=1).run()
+    before = (tmp_path / "checkpoint.pkl").read_bytes()
+    other = _search_for(tmp_path, FakeRunner({}), solute="Mo", n_solute_max=2)
+    with pytest.raises(ValueError, match=r"the solute \(Nb, now Mo\)"):
+        other.resume_or_init()
+    other.lock.release()
+    assert (tmp_path / "checkpoint.pkl").read_bytes() == before
+    same = _search_for(tmp_path, FakeRunner({}), n_solute_max=2)
+    same.resume_or_init()
+    assert set(same.run()["n_solute"]) == {1, 2}
+
+
+def test_a_checkpoint_without_an_identity_is_resumed_with_a_note(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _search_for(tmp_path, FakeRunner({}), solute=None, n_solute_max=1).run()  # as an older version wrote it
+    search = _search_for(tmp_path, FakeRunner({}), n_solute_max=2)
+    search.resume_or_init()
+    search.run()
+    assert search.runner.rounds_run == [2]
+    assert any("older version" in m for m in search.messages)
+
+
+@pytest.mark.parametrize("solute, n_submitted", [("Nb", 3), ("Mo", 5)])
+def test_an_interrupted_first_round_is_continued_only_by_the_same_search(tmp_path, monkeypatch, solute, n_submitted):
+    monkeypatch.chdir(tmp_path)  # there is no checkpoint yet that could refuse it
+    with pytest.raises(RuntimeError, match="the kernel died"):
+        _search_for(tmp_path, FakeRunner({}, crash_after=2), n_solute_max=1).run()
+    runner = FakeRunner({})
+    search = _search_for(tmp_path, runner, solute=solute, n_solute_max=1, resume_interrupted_round=True)
+    search.resume_or_init()
+    search.run()
+    assert runner.n_candidates == {1: n_submitted}
+
+
+def test_running_a_search_again_that_mu_star_stopped_calculates_nothing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    first = _search_for(tmp_path, FakeRunner({}, default_energy=1.0), stop_after_n_positive_mu_star=2)
+    first.run()
+    assert first.runner.rounds_run == [1, 2]
+    again = _search_for(tmp_path, FakeRunner({}, default_energy=1.0), stop_after_n_positive_mu_star=2)
+    again.resume_or_init()
+    results = again.run()
+    assert again.runner.rounds_run == [] and set(results["n_solute"]) == {1, 2}
+    assert any("Nothing to run: mu* was positive" in m for m in again.messages)
+
+
+@pytest.mark.parametrize("change, rounds", [(dict(n_solute_max=3), [3]), (dict(stop_after_n_positive_mu_star=4), [3, 4])])
+def test_a_search_that_mu_star_stopped_can_be_continued(tmp_path, monkeypatch, change, rounds):
+    monkeypatch.chdir(tmp_path)
+    settings = dict(stop_after_n_positive_mu_star=2)
+    _search_for(tmp_path, FakeRunner({}, default_energy=1.0), **settings).run()
+    again = _search_for(tmp_path, FakeRunner({}, default_energy=1.0), **{**settings, **change})
+    again.resume_or_init()
+    again.run()
+    assert again.runner.rounds_run == rounds
+
+
+def test_mu_star_follows_the_reference_energies_of_the_run_that_resumes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _search_for(tmp_path, FakeRunner({1: -2.0, 2: -6.0}), n_solute_max=2).run()
+    search = _search_for(tmp_path, FakeRunner({3: -6.0}), n_solute_max=3)
+    search.mu_solute_bulk = -5.0
+    search.resume_or_init()
+    assert search.mu_history == pytest.approx({1: 3.0, 2: 2.0})  # E / n + 5
+    assert any("mu* of n_solute=1, 2 differs" in m for m in search.messages)
+    search.run()
+    assert search.mu_history == pytest.approx({1: 3.0, 2: 2.0, 3: 3.0})
+
+
+def test_the_diagrams_are_named_after_the_results_file_and_kept_on_a_fresh_start(tmp_path, monkeypatch):
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")  # not written to the current folder
+    _search_for(tmp_path, FakeRunner({}), n_solute_max=2).run()
+    images = {p.name for p in tmp_path.glob("*.png")}
+    assert images == {"results_DPD_upto_n1.png", "results_DPD_upto_n2.png"}
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+    (tmp_path / "checkpoint.pkl").unlink()
+    _search_for(tmp_path, FakeRunner({}), n_solute_max=1).run()
+    after = {p.name for p in tmp_path.glob("*.png")}
+    assert "results_DPD_upto_n1.png" in after and "results_DPD_upto_n2.png" not in after
+    assert len([n for n in after if "before_fresh_start" in n]) == 2

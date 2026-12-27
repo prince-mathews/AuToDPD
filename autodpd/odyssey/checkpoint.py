@@ -11,9 +11,10 @@ in the middle of a save leaves the previous complete file in place instead of a 
 The strategy keeps its own state in the checkpoint (`Strategy.state_dict`), and a checkpoint can
 only be resumed with the strategy that wrote it.
 
-Caveat: this assumes the same search parameters (max_calculations_per_round, the strategy's
-settings, etc.) are used across the interruption -- resuming with different settings partway
-through isn't validated and may give inconsistent results.
+The checkpoint also records what the search calculates (`autodpd.odyssey.search_identity`): the solute, the
+structure and the calculation settings. A search that differs in one of them cannot resume from it. Other
+settings (max_calculations_per_round, the strategy's settings, ...) may change between runs; they apply to the
+rounds that have not run yet.
 """
 
 import os
@@ -46,13 +47,14 @@ def write_pickle_atomically(obj, path):
 
 
 def save_checkpoint(checkpoint_path, strategy_name, strategy_state, mu_history, last_completed_n_solute,
-                    sites=None):
+                    sites=None, identity=None):
     """`strategy_state` is whatever the strategy's `state_dict()` returned; the strategy's name is
     stored with it so a checkpoint is never handed to a different strategy. `sites` (the site
     labels, in order) lets a resume check that the site positions in the state still mean the same
-    sites."""
+    sites, and `identity` (`search_identity`) that it is the same search."""
     write_pickle_atomically({
         "sites": None if sites is None else [str(label) for label in sites],
+        "identity": identity,
         "strategy": strategy_name,
         "strategy_state": strategy_state,
         "mu_history": mu_history,

@@ -5,6 +5,11 @@ automatically. AuToDPD searches the combinatorial space of solute arrangements a
 boundary, for the most stable one at every concentration, runs the calculations on a cluster, and builds the defect
 phase diagram from the results.
 
+Building a defect phase diagram usually means stitching together separate notebooks for finding sites, generating
+configurations, submitting jobs, collecting results and plotting. AuToDPD does all of it in one package, with a
+single call to `run_search`. It is made for planar defects and has been tested so far on symmetric tilt grain
+boundaries (see [Scope](#scope)).
+
 ## What is a defect phase diagram?
 
 A planar defect, such as a grain boundary or a stacking fault, can hold solute atoms in many arrangements, and
@@ -101,9 +106,12 @@ runner = LammpsSpec(
   - With `keep_jobs=True`, the finished job is moved to `project_path` and recorded in the shared database.
   - Works with a single stage only.
 - **`max_calculations_per_round`** (in `SearchSettings`): the most calculations a round may run. How much is
-  enough depends on the defect: on the symmetric grain boundaries tested so far, 4 000 to 10 000 per round found
-  the best configuration, and easier ones needed far less. More geometrically complex defects could require
-  a higher number.
+  enough depends on the defect and the size of the supercell. For small supercells of symmetric tilt CSL grain
+  boundaries (up to about 30 sites at the decorated interface), 4 000 to 10 000 per round is a good starting
+  point: on those tested so far (see [Scope](#scope)), with 24 (Σ5(310)) and 32 (Σ9) sites within 7 Å of the
+  interface plane, larger budgets, up to 30 000, gave the same best configuration, and easier ones needed far less.
+  Larger supercells and more geometrically complex defects could require a higher number. To check your own
+  defect, repeat the search with a larger budget and see whether the best configurations stay the same.
 - **Slurm jobs of several candidates**: each Slurm job calculates several candidates one after another, so the
   queue is not flooded with short jobs. By default, the number per job follows the measured time per candidate,
   so a job runs about `job_minutes` (15), at most half of `run_time_max`; until the first candidates are timed a
@@ -124,7 +132,7 @@ runner = LammpsSpec(
 | `<checkpoint_path>.round_plan`, `.round_results` | the round in progress (removed when it ends) |
 | `<checkpoint_path>.lock`, `executorlib_cache.lock` | one kernel per run (see below) |
 | `log_path` | the progress log |
-| `<defect_name>_DPD_upto_n<n>.png` | the phase diagram after each round |
+| `<out_path name>_DPD_upto_n<n>.png` | the phase diagram after each round |
 | `executorlib_cache/` | executorlib's working files, cleared automatically (`executor_cache_directory` in `LammpsSpec`) |
 | `executorlib_cache_failed/`, `<project>/failed_on_node/` | files of failed calculations, for inspection; delete them when done |
 
@@ -155,7 +163,12 @@ got, from another notebook.
 - **Resume:** run the same script again. The search continues from its checkpoint; an interrupted round
   continues where it stopped (`SearchSettings(resume_interrupted_round=...)`: `True`, `False` to start it over,
   or `"ask"`).
-- **Continue a finished run:** raise `n_solute_max` and run again.
+- **Continue a finished run:** raise `n_solute_max` and run again. A search that mu* has stopped calculates nothing
+  more when run again; set `n_solute_max` or a larger `stop_after_n_positive_mu_star` to continue it.
+- **Same search only:** a checkpoint is resumed only with the solute, structure, potential and LAMMPS settings it was
+  written with; the message says what differs. Other reference energies are fine: mu* and the phase diagram are worked
+  out again from the results. A finished job kept in `project_path` (`keep_jobs=True`) is likewise reused only if it
+  is the same calculation; otherwise the run stops, so use another `project_path` for another potential.
 - **Change settings between runs:** new settings apply to the rounds that have not run yet; completed rounds are
   kept as they are. E.g. a smaller `max_calculations_per_round` for larger `n_solute`: on resume, the parents of
   the next round are chosen again with the new settings. To recalculate completed rounds, e.g. with a larger
@@ -340,6 +353,26 @@ decision. `result.dft.report()` shows, per n_solute, which configuration DFT fou
 ranked it, and `with result.dft as dft: dft.wait()` carries on with the jobs. After a kernel restart, running
 `run_search` again with the same files resumes both the search and the DFT jobs.
 
+### Bulk intermetallics in the phase diagram
+
+A bulk intermetallic phase, e.g. Ni3Nb, can take up the solute at a lower chemical potential than the solute's own
+bulk. Give its energy and it is marked in the phase diagram with a vertical line:
+
+```python
+from autodpd.odyssey.settings import Intermetallic, ThermoReferences
+
+ThermoReferences(..., intermetallics=[
+    Intermetallic("Ni3Nb", energy_per_atom=E_Ni3Nb),    # its formula and energy per atom, same potential as the rest
+    Intermetallic("Ni6Nb7", mu_solute=mu_Nb),           # or the solute's chemical potential in it, absolute like
+])                                                      # mu_solute_bulk
+```
+
+From the energy, the chemical potential is the one at which the phase is in equilibrium with the bulk host:
+`mu_solute = (E - x * mu_host) / y` for x host and y solute atoms with total energy E. Defect phases stable only above
+the lowest line are metastable against that bulk phase, but can still form where it does not nucleate. The search
+itself does not use the lines: it still stops on mu* relative to the pure solute. For a diagram of your own, use
+`DefectPhaseDiagram.add_intermetallic(label, mu_solute)`.
+
 ### Defect area and cell size
 
 The area of the defect is computed from the cell you search, for any cell shape: `defect_area(cell, geometry)` in
@@ -399,7 +432,7 @@ autodpd/
         strategies/              BeamSearch, Genetic and the Strategy interface
         candidates.py            beam children, exploration and survivor selection
         stopping.py              mu* stopping rule and its plot
-        settings.py              SearchSettings, ThermoReferences, DftSettings
+        settings.py              SearchSettings, ThermoReferences, Intermetallic, DftSettings
         pyiron_runner.py         PyironRunner: submission through executorlib, restarts, cleanup
         lammps_runner.py         LammpsRunner, LammpsSpec, LammpsStage and the LAMMPS stage function
         vasp_runner.py           VaspRunner, VaspStage and the VASP stage function with its restart rules
@@ -413,6 +446,7 @@ autodpd/
         run_lock.py              one kernel per run
         progress.py              round_progress
         relaxation_check.py      fixed grain interiors, and the check for grains that slide
+        search_identity.py       whether a job or a checkpoint belongs to the same calculation or search
         provenance.py            lineage and evolution of the best configurations
         logging_utils.py         the progress log
 examples/
