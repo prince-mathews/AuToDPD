@@ -213,7 +213,8 @@ def _children(settings, ctx, round_df, n_solute, size, seen, rng):
         child = ctx.canonicalize(frozenset(sites))
         if child in meta or child in seen:
             continue
-        better, other = (first, second) if first[1] <= second[1] else (second, first)
+        # a mutated configuration comes from `first` alone, whichever of the two has the lower energy
+        better, other = (first, second) if origin == "mutation" or first[1] <= second[1] else (second, first)
         meta[child] = {"origin": origin, "parent": better[0], "parent_energy": better[1],
                        "parent2": other[0] if origin == "crossover" else None}
     return meta

@@ -594,3 +594,90 @@ def test_a_clean_formation_energy_needs_the_one_decorated_case():
     dpd = DefectPhaseDiagram('Nb', [-2.0, 1.0], -5.0, -10.0, 0)
     with pytest.raises(ValueError, match="pass e_pure"):
         dpd.add_phase('both', 1, 50, -250.0, 50.0, clean_formation_energy=0.01)
+
+
+# -- bulk intermetallics ------------------------------------------------------------------------------------
+
+def _vertical_lines(ax):
+    return {l.get_label(): l.get_xdata()[0] for l in ax.lines if "(bulk)" in str(l.get_label())}
+
+
+class TestIntermetallics:
+    def _dpd(self, mu_range='auto'):
+        dpd = _auto_dpd(mu_range)  # mu_host = -5, mu_solute_bulk = -10
+        _add(dpd, 1, -1.0)
+        return dpd
+
+    def test_the_line_is_drawn_relative_to_the_bulk_solute_and_listed_last(self):
+        dpd = self._dpd()
+        dpd.add_intermetallic('Ni3Nb', -10.6)
+        fig, ax = dpd.plot_at_temperature(0)
+        assert list(_vertical_lines(ax).values()) == pytest.approx([-0.6])
+        texts = [t.get_text() for t in ax.get_legend().get_texts()]
+        assert len(texts) == 3 and texts[-1].startswith('Ni3Nb (bulk)') and '-0.600 eV' in texts[-1]
+
+    def test_the_defect_phases_and_their_boundaries_stay_the_same(self):
+        plain, marked = self._dpd([-2.0, 0.5]), self._dpd([-2.0, 0.5])
+        marked.add_intermetallic('Ni3Nb', -10.6)
+        assert np.array(marked.get_hull(0)) == pytest.approx(np.array(plain.get_hull(0)))
+
+    def test_the_automatic_range_widens_to_show_the_line(self):
+        dpd = self._dpd()
+        assert dpd.mu_solute[0] == pytest.approx(-1.5)
+        dpd.add_intermetallic('Ni3Nb', -13.0)
+        assert dpd.mu_solute == pytest.approx([-3.5, 0.5])
+
+    def test_a_line_outside_the_plotted_range_is_left_out(self):
+        dpd = self._dpd([-2.0, 0.5])
+        dpd.add_intermetallic('Ni3Nb', -13.0)
+        fig, ax = dpd.plot_at_temperature(0)
+        assert _vertical_lines(ax) == {} and len(ax.get_legend().get_texts()) == 2
+
+    def test_each_temperature_has_its_own_line(self):
+        dpd = DefectPhaseDiagram('Nb', [-2.0, 1.0], [-5.0, -5.0], [-10.0, -10.5], [0, 300])
+        dpd.add_phase('clean', 0, 100, [-500.0, -500.0], 100.0, e_pure=[-500.0, -500.0])
+        dpd.add_intermetallic('Ni3Nb', [-10.6, -10.8])
+        for temperature, expected in ((0, -0.6), (300, -0.3)):
+            fig, ax = dpd.plot_at_temperature(temperature)
+            assert list(_vertical_lines(ax).values()) == pytest.approx([expected])
+
+    def test_wrong_values_and_two_values_for_one_name_are_rejected(self):
+        dpd = self._dpd()
+        dpd.add_intermetallic('Ni3Nb', -10.6)
+        dpd.add_intermetallic('Ni3Nb', -10.6)  # the same again changes nothing
+        assert len(dpd.intermetallics) == 1
+        with pytest.raises(ValueError, match="another mu_solute"):
+            dpd.add_intermetallic('Ni3Nb', -10.7)
+        for bad in (float('nan'), [-10.0, -11.0]):
+            with pytest.raises(ValueError, match="finite number"):
+                dpd.add_intermetallic('x', bad)
+
+
+# ── formation energies worked out by hand ─────────────────────────────────────
+
+def _formation_energies_at(dpd, mu):
+    return dpd._formation_energies(np.array([mu]))[:, 0, 0]
+
+
+def test_formation_energy_of_one_decorated_interface_by_hand():
+    """100 atoms, 2 of them solute at one of the two interfaces of 50 A^2 each; mu_host = -5, mu_bulk = -10.
+    The clean cell holds two interfaces: E_pure - N mu_host = -499 + 500 = 1 eV, so 0.5 eV each.
+    The solutes add E_alloy - E_pure + 2 mu_host - 2 (mu_bulk + mu) = -10.4 - 10 + 20 - 2 mu = -0.4 - 2 mu.
+    One decorated interface: (0.5 - 0.4 - 2 mu) / 50."""
+    dpd = DefectPhaseDiagram('Nb', [-1, 1], -5.0, -10.0, 0)
+    dpd.add_phase('n=2', 2, 100, -509.4, 50.0, e_pure=-499.0)
+    assert _formation_energies_at(dpd, 0.0) == pytest.approx([0.1 / 50])
+    assert _formation_energies_at(dpd, 0.3) == pytest.approx([-0.5 / 50])
+
+
+def test_formation_energy_with_both_interfaces_decorated_by_hand():
+    """The same cell with 2 solutes at each interface: 4 in the cell, and twice the energy change. Per interface
+    that is the same as one decorated interface, in energy and in solute excess."""
+    dpd = DefectPhaseDiagram('Nb', [-1, 1], -5.0, -10.0, 0)
+    dpd.add_phase('both', 4, 100, -499.0 + 2 * -10.4, 50.0)
+    dpd.add_phase('one', 2, 100, -509.4, 50.0, e_pure=-499.0)
+    for mu, expected in ((0.0, 0.1 / 50), (0.3, -0.5 / 50)):
+        assert _formation_energies_at(dpd, mu) == pytest.approx([expected, expected])
+    dpd._compute_energies()
+    for label in ('both', 'one'):
+        assert dpd._with_solute_excess(label).endswith("= 4.00 nm$^{-2}$")

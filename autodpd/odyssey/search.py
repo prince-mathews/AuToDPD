@@ -32,14 +32,16 @@ import time
 import matplotlib.pyplot as plt
 import pandas as pd
 
+from autodpd.dpd import effective_chemical_potential
 from autodpd.odyssey import results_store
 from autodpd.odyssey.checkpoint import load_checkpoint, save_checkpoint
 from autodpd.odyssey.round_state import RoundState
 from autodpd.odyssey.rounds import conclude_round, record_selection
 from autodpd.odyssey.run_lock import RunLock
+from autodpd.odyssey.search_identity import difference_between_searches
 from autodpd.odyssey.settings import SearchSettings, ThermoReferences
 from autodpd.odyssey.sites import canonicalize, check_permutations
-from autodpd.odyssey.stopping import update_progress_plot
+from autodpd.odyssey.stopping import has_stopped, update_progress_plot
 from autodpd.odyssey.strategies import Plan, SearchContext, strategy_from
 from autodpd.odyssey.strategies.base import eligible
 
@@ -47,7 +49,8 @@ from autodpd.odyssey.strategies.base import eligible
 class Search:
     def __init__(self, *, sites, site_permutations=None, runner, dpd, defect_name,
                  settings: SearchSettings, references: ThermoReferences, defect_area,
-                 log, out_path, checkpoint_path, strategy, dft=None, dft_wait_at_end=False, relaxation_check=None):
+                 log, out_path, checkpoint_path, strategy, dft=None, dft_wait_at_end=False, relaxation_check=None,
+                 identity=None):
         """The round loop that `autodpd.odyssey.run.run_search` sets up and runs; call `run_search`, which
         prepares everything given here from the defect structure.
 
@@ -69,6 +72,8 @@ class Search:
             Pure_interface_change, Flagged_relaxation, Excluded); with `settings.exclude_sliding` the flagged
             ones are left out of the search (see `SearchSettings`). On resume, saved rounds without these
             columns are measured, and Excluded is set again from the current `exclude_sliding`.
+        identity : what the search calculates (`autodpd.odyssey.search_identity.search_identity`), stored with the
+            checkpoint; a checkpoint of a search that differs is not resumed. None: not checked.
         """
         if site_permutations is None:
             raise TypeError("Search needs site_permutations (the symmetry of the sites): "
@@ -115,6 +120,7 @@ class Search:
         self.dft_wait_at_end = dft_wait_at_end
         self.relaxation_check = relaxation_check
         self.exclude_sliding = settings.exclude_sliding
+        self.identity = identity
         self._warned_unchecked = False  # the warning that results cannot be checked is logged once
         if self.exclude_sliding and relaxation_check is None:
             raise ValueError("settings.exclude_sliding needs a relaxation_check to find the configurations to exclude")
@@ -150,6 +156,7 @@ class Search:
                 f"{saved_sites[:3]}) than this search has ({len(self.sites)}, e.g. {[str(s) for s in self.sites[:3]]}); "
                 f"its configurations would mean different atoms. This happens when the structure or the cutoff "
                 f"changed. Move the checkpoint and result files away to start a new run.")
+        self._check_same_search(checkpoint.get("identity"))
         self.strategy.load_state_dict(checkpoint["strategy_state"])
         self.mu_history = checkpoint["mu_history"]
         self.start_n_solute = checkpoint["last_completed_n_solute"] + 1
@@ -172,6 +179,7 @@ class Search:
         self.all_round_dfs = [prior_df] if len(prior_df) else []
         completed = prior_df[prior_df["n_solute"] < self.start_n_solute] if len(prior_df) else prior_df
         self.strategy.restore_from_results(eligible(completed))
+        self._update_mu_history(eligible(completed))
 
         last_added = None
         for n_prev in range(1, self.start_n_solute):
@@ -189,13 +197,43 @@ class Search:
         self.log(f"Resuming from checkpoint: last completed n_solute={checkpoint['last_completed_n_solute']}, "
                  f"continuing from n_solute={self.start_n_solute}")
 
+    def _check_same_search(self, saved):
+        """Refuses to resume a checkpoint of another search: its results would be mixed with this one's."""
+        if self.identity is None:
+            return
+        if saved is None:
+            self.log(f"NOTE: the checkpoint {self.checkpoint_path} was written by an older version, which did not "
+                     f"record the solute, structure and calculation settings; make sure they are the same as before")
+            return
+        difference = difference_between_searches(saved, self.identity)
+        if difference:
+            raise ValueError(
+                f"the checkpoint {self.checkpoint_path} was written by another search. What differs: {difference}. "
+                f"Its results cannot be mixed with this search's. Use another checkpoint_path and out_path for "
+                f"this search, or move the checkpoint and result files away to start a new one there.")
+
+    def _update_mu_history(self, completed):
+        """mu* of the completed rounds from their results and the current reference energies (and the current
+        `exclude_sliding`), as the phase diagram is rebuilt from them too."""
+        updated = dict(self.mu_history)
+        best = completed.groupby("n_solute")["Energy"].min() if len(completed) else {}
+        for n_solute, energy in best.items():
+            updated[int(n_solute)] = effective_chemical_potential(
+                energy, self.energy_clean_defect, int(n_solute), self.mu_host, self.mu_solute_bulk)
+        changed = [n for n in updated if abs(updated[n] - self.mu_history.get(n, float("inf"))) > 1e-6]
+        self.mu_history = dict(sorted(updated.items()))
+        if changed:
+            self.log(f"mu* of n_solute={', '.join(map(str, sorted(changed)))} differs from the earlier run's (e.g. "
+                     f"other reference energies): using the current ones, e.g. "
+                     f"mu*({min(changed)}) = {updated[min(changed)]:+.4f} eV")
+
     def _plot_dpd(self, n_solute, save=True):
-        """Shows (and, with `save`, writes to `<defect_name>_DPD_upto_n<n>.png`) the
+        """Shows (and, with `save`, writes next to the results file, see `results_store.diagram_path`) the
         phase diagram with the phases added so far, i.e. those up to `n_solute`."""
         fig, ax = self.dpd.plot_at_temperature(temperature=0, figsize=(10, 5), plot_intersections=True)
         ax.axvline(x=0, color="k", ls="--", lw=1)
         if save:
-            dpd_fig_path = f"{self.defect_name}_DPD_upto_n{n_solute}.png"
+            dpd_fig_path = results_store.diagram_path(self.out_path, n_solute)
             fig.savefig(dpd_fig_path, dpi=150, bbox_inches="tight")
         plt.show()
         plt.close(fig)
@@ -218,7 +256,8 @@ class Search:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         moved = []
         for what, path in (("results file", self.out_path), ("round files", results_store.rounds_folder(self.out_path)),
-                           ("checkpoint", self.checkpoint_path)):
+                           ("checkpoint", self.checkpoint_path),
+                           *(("phase diagram", path) for path in results_store.saved_diagrams(self.out_path))):
             if os.path.exists(path):
                 target = _aside_name(path, stamp)
                 os.replace(path, target)
@@ -235,11 +274,17 @@ class Search:
     def _run(self):
         if not self.resumed_from_checkpoint:
             self._move_aside_before_fresh_start()
+        already_stopped = (self.resumed_from_checkpoint and self.n_solute_max is None
+                           and has_stopped(self.mu_history, self.stop_after_n_positive_mu_star))
         if self.start_n_solute > self.n_solute_ceiling:
             self.log(f"Nothing to run: every round up to n_solute={self.start_n_solute - 1} is already completed "
                      f"and the search goes no further than n_solute={self.n_solute_ceiling}"
                      + (" (n_solute_max). Raise n_solute_max to continue."
                         if self.n_solute_ceiling == self.n_solute_max else " (every site is occupied)."))
+        elif already_stopped:
+            self.log(f"Nothing to run: mu* was positive for the last {self.stop_after_n_positive_mu_star} completed "
+                     f"n_solute levels (up to n_solute={self.start_n_solute - 1}), which ended the search. To "
+                     f"continue it, set n_solute_max or a larger stop_after_n_positive_mu_star.")
         elif self.n_solute_max is not None:
             self.log(f"n_solute range given: running through n_solute={self.n_solute_ceiling} regardless of "
                      f"mu* (mu*-based early stopping is disabled while a range is set)")
@@ -247,7 +292,7 @@ class Search:
         if self.dft is not None:
             self.dft.step()  # picks up DFT jobs from before a restart: finished, still running or to resubmit
         n_solute = self.start_n_solute
-        while n_solute <= self.n_solute_ceiling:
+        while n_solute <= self.n_solute_ceiling and not already_stopped:
             if not self._run_round(n_solute):
                 break
             n_solute += 1
@@ -291,6 +336,7 @@ class Search:
         """Freezes the batches planned so far (`candidates` lists all of them, for `round_progress`)."""
         self.round_state.update_plan(n_solute, {
             "sites": list(self.sites),
+            "identity": self.identity,
             "batches": batches,
             "candidates": [c for batch in batches for c in batch["candidates"]],
         })
@@ -429,6 +475,12 @@ class Search:
         frozen = self.round_state.load_plan(n_solute)
         if frozen is not None and frozen.get("sites") != list(self.sites):
             frozen = None  # left over from a different structure
+        if frozen is not None and self.identity is not None and frozen.get("identity") is not None:
+            difference = difference_between_searches(frozen["identity"], self.identity)
+            if difference:  # only before the first checkpoint: later ones are refused by resume_or_init
+                self.log(f"  n_solute={n_solute} was interrupted in another search (what differs: {difference}): "
+                         f"starting it over")
+                frozen = None
         restored, batches = [], []
         if frozen is not None:
             restored = self.round_state.load_rows(n_solute)
@@ -449,7 +501,8 @@ class Search:
                 self.round_state.clear()
                 frozen, batches = None, []
         if frozen is None:
-            self.round_state.start(n_solute, {"sites": list(self.sites), "batches": [], "candidates": []})
+            self.round_state.start(n_solute, {"sites": list(self.sites), "identity": self.identity, "batches": [],
+                                              "candidates": []})
         n_frozen = len(batches)
 
         done = {tuple(sorted(row["Site_indices"])) for row in restored}
@@ -526,7 +579,7 @@ class Search:
 
         # the checkpoint holds this round's mu* too, so a resumed run sees the same history
         save_checkpoint(self.checkpoint_path, self.strategy.name, self.strategy.state_dict(), self.mu_history,
-                        n_solute, sites=self.sites)  # round is now fully complete -- safe point to resume from later
+                        n_solute, sites=self.sites, identity=self.identity)  # round is now fully complete -- safe point to resume from later
         self.round_state.clear()  # the checkpoint now covers this round, so the mid-round files are done with
         # results and checkpoint are on disk, so the runner may now delete finished jobs (keep_jobs=False)
         self.runner.cleanup_round(submitted, status_by_name, job_name_map)
@@ -562,7 +615,7 @@ def _aside_name(path, stamp):
     """`path` with `.before_fresh_start_<stamp>` inserted before its file extensions (so a `.pkl.gz` stays
     readable by pandas), made unique if needed."""
     directory, name = os.path.split(path)
-    stem, extension = results_store.split_extensions(name)
+    stem, extension = os.path.splitext(name) if name.endswith(".png") else results_store.split_extensions(name)
     candidate = os.path.join(directory, f"{stem}.before_fresh_start_{stamp}{extension}")
     counter = 1
     while os.path.exists(candidate):

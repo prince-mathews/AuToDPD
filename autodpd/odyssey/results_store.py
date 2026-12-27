@@ -44,6 +44,22 @@ def round_path(out_path, n_solute):
     return os.path.join(rounds_folder(out_path), f"n_solute_{n_solute}{extension}")
 
 
+def diagram_path(out_path, n_solute):
+    """The image of the phase diagram with the phases up to `n_solute`. Named after `out_path`, which every run has
+    of its own, so runs on the same defect (e.g. with another solute) do not overwrite each other's images."""
+    directory, name = os.path.split(str(out_path))
+    return os.path.join(directory, f"{split_extensions(name)[0]}_DPD_upto_n{n_solute}.png")
+
+
+def saved_diagrams(out_path):
+    """The images `diagram_path` names that exist, in order of n_solute."""
+    directory, name = os.path.split(str(out_path))
+    pattern = re.compile(re.escape(split_extensions(name)[0]) + r"_DPD_upto_n(\d+)\.png")
+    folder = directory or "."
+    found = [pattern.fullmatch(f) for f in os.listdir(folder)] if os.path.isdir(folder) else []
+    return [diagram_path(out_path, n) for n in sorted(int(m.group(1)) for m in found if m)]
+
+
 def light(df):
     """`df` without the heavy columns."""
     return df.drop(columns=[c for c in HEAVY_COLUMNS if c in df.columns])

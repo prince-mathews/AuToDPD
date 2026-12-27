@@ -141,7 +141,8 @@ def test_lineage_leads_back_to_n_solute_1_through_generations(tmp_path, monkeypa
     chain = lineage(df, best_per_n(df)["Site_indices"].iloc[-1])
     assert chain[0]["n_solute"] == 1 and chain[0]["origin"] == "seed"
     assert chain[-1]["n_solute"] == 4
-    assert len(takeover_report(df)) >= 0  # runs on a table with the genetic origins
+    report = takeover_report(df)  # works on a table with the genetic origins
+    assert set(report["n_solute"]) <= set(df["n_solute"]) and len(report) <= df["n_solute"].nunique()
 
 
 def test_the_search_finds_the_best_configuration_without_calculating_everything(tmp_path, monkeypatch):

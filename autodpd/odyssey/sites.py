@@ -7,7 +7,6 @@ explicit choice, never assumed.
 """
 
 import functools
-import re
 
 import numpy as np
 

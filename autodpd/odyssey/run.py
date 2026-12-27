@@ -22,6 +22,7 @@ from autodpd.odyssey.logging_utils import Logger
 from autodpd.odyssey.naming import JobNamer
 from autodpd.odyssey.relaxation_check import RelaxationCheck, grain_interior_constraint
 from autodpd.odyssey.search import Search
+from autodpd.odyssey.search_identity import search_identity
 from autodpd.odyssey.settings import SearchSettings, ThermoReferences
 from autodpd.odyssey.site_identification import identify_defect_sites
 from autodpd.odyssey.sites import choose_interface, describe_symmetry, list_interface_ids, symmetry_permutations
@@ -188,6 +189,9 @@ def run_search(defect_structure, solute, defect_name, runner, *,
     `settings.sliding_tolerance` (see `SearchSettings.exclude_sliding`).
     """
     _check_inputs(defect_structure, solute, mu_range, defect_site_distance_cutoff)
+    hosts = set(defect_structure.get_chemical_symbols()) - {solute}
+    intermetallics = [(i.name, i.solute_chemical_potential(solute, hosts, references.mu_host))
+                      for i in references.intermetallics]  # a wrong formula fails here, before any set-up
     strategy = strategy_from(strategy)  # fails here, before any set-up, if none or a wrong one is given
     for path in (out_path, checkpoint_path):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -247,6 +251,13 @@ def run_search(defect_structure, solute, defect_name, runner, *,
                   e_pure=references.energy_clean_defect, area=area,
                   clean_formation_energy=references.clean_defect_formation_energy)
 
+    for name, mu_solute in intermetallics:
+        dpd.add_intermetallic(name, mu_solute)
+        mu = mu_solute - references.mu_solute_bulk
+        log(f"Intermetallic {name}: forms at a solute chemical potential of {mu:+.3f} eV relative to bulk {solute}; "
+            + ("defect phases stable only above it are metastable against it" if mu <= 0 else
+               f"above bulk {solute} itself, so it is not stable with these energies (check them)"))
+
     namer = JobNamer(search_structure, indices, sites, solute, defect_name)
     runner = runner.build(namer, log) if hasattr(runner, "build") else runner(namer)
     if fix_grain_interiors is not None:
@@ -262,7 +273,8 @@ def run_search(defect_structure, solute, defect_name, runner, *,
         search = Search(sites=sites, site_permutations=site_permutations, runner=runner, dpd=dpd,
                         defect_name=defect_name, settings=settings, references=references, defect_area=area, log=log,
                         out_path=out_path, checkpoint_path=checkpoint_path, strategy=strategy, dft=verifier,
-                        dft_wait_at_end=getattr(dft, "wait_at_end", False), relaxation_check=relaxation_check)
+                        dft_wait_at_end=getattr(dft, "wait_at_end", False), relaxation_check=relaxation_check,
+                        identity=search_identity(solute, search_structure, runner))
         search.resume_or_init()
         results = search.run()
         return SearchResult(results=results, dpd=dpd, mu_history=dict(search.mu_history),

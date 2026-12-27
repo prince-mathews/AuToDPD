@@ -148,3 +148,45 @@ def test_site_statistics_credit_the_mirror_image_of_each_calculated_configuratio
                         images=lambda c: equivalent_configurations(c, mirror))
     assert state.site_visits == {0: 1, 1: 1, 2: 1}  # site 2 was not calculated, but its twin 1 was
     assert state.site_rank_sum == {0: 1.0, 1: 0.0, 2: 0.0}  # (1,) was the better of the two
+
+
+@pytest.mark.parametrize("budget", [20, 35, 45])
+def test_the_beam_keeps_the_most_parents_whose_children_fit_in_the_budget(budget):
+    """Parents share children, so far more of them fit than budget / children per parent."""
+    import itertools
+
+    from autodpd.odyssey.strategies import BeamSearchSettings
+    from autodpd.odyssey.strategies.beam_search import distinct_children, select_beam
+
+    context = _context(n_sites=8, budget=budget)
+    pairs = [frozenset(c) for c in itertools.combinations(range(8), 2)]
+    df = _round_df(pairs, [float(i) for i in range(len(pairs))])
+    kept = select_beam(BeamSearchSettings(exploration_fraction=0, improvement_fraction=0), context, df, 2).kept
+
+    n_children = [len(distinct_children(pairs[:k], 8, lambda c: c)) for k in range(1, len(pairs) + 1)]
+    assert len(kept) == sum(n <= budget for n in n_children) > budget // 6
+
+
+def _second_generation(**settings):
+    """(first generation from lowest energy up, meta of the second) for 20 of the triples of 12 sites."""
+    import itertools
+
+    from autodpd.odyssey.strategies import GeneticSettings
+    from autodpd.odyssey.strategies.genetic import GeneticState, plan_genetic
+
+    triples = [frozenset(c) for c in itertools.combinations(range(12), 3)][::11]
+    df = _round_df(triples, [float(i) for i in range(len(triples))])
+    settings = GeneticSettings(population_size=len(triples), n_generations=3, elite_fraction=0, **settings)
+    return [tuple(sorted(t)) for t in triples], plan_genetic(settings, GeneticState(), _context(12), 3, 1, df).meta
+
+
+def test_genetic_parents_are_mostly_the_low_energy_ones():
+    ranked, meta = _second_generation(tournament_size=5, crossover_rate=0.0)
+    ranks = [ranked.index(m["parent"]) for m in meta.values()]
+    assert len(ranks) == 20 and sum(ranks) / len(ranks) < len(ranked) / 4, "the best of 5 random ones, on average"
+
+
+def test_a_mutated_configuration_records_the_parent_it_was_made_from():
+    _, meta = _second_generation(tournament_size=2, crossover_rate=0.0)
+    for child, m in meta.items():
+        assert m["origin"] == "mutation" and len(child & set(m["parent"])) == 2, "one of the 3 sites was moved"

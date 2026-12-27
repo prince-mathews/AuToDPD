@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from autodpd.odyssey.pyiron_runner import PyironRunner, Stage, reuse_or_clear_existing_job
+from autodpd.odyssey.search_identity import (DifferentCalculationError, comparable_settings, difference_between_settings,
+                                             difference_between_structures, structure_record)
 
 
 def _as_input_control_file(commands):
@@ -29,6 +31,28 @@ def _as_input_control_file(commands):
     if not all(isinstance(c, str) and c.strip() for c in commands):
         raise ValueError("extra_lammps_commands must be a list of non-empty strings")
     return {"#": "extra commands\n" + "\n".join(c.strip() for c in commands)}
+
+
+def check_finished_lammps_job(job, structure, potential, minimization_options=None, lmp_command=None,
+                              extra_lammps_commands=None):
+    """Raises DifferentCalculationError if the finished `job` is not the calculation these arguments ask for: jobs
+    are found by name, which says nothing about the potential, the settings or the atom positions."""
+    def settings(potential, options, commands):
+        return comparable_settings({"potential": potential, "minimization_options": options,
+                                    "extra_lammps_commands": commands})
+
+    commands = _as_input_control_file(extra_lammps_commands) if extra_lammps_commands else None
+    stored = {name: job.input[name] if name in job.input.keys() else None
+              for name in ("structure", "potential", "calc_kwargs", "input_control_file")}
+    difference = (difference_between_structures(structure_record(stored["structure"]), structure_record(structure))
+                  or difference_between_settings(
+                      settings(stored["potential"], stored["calc_kwargs"], stored["input_control_file"]),
+                      settings(potential, minimization_options, commands)))
+    if difference:
+        raise DifferentCalculationError(
+            f"the project {job.project.path} already has a finished job {job.job_name}, but it was calculated with "
+            f"something else: {difference}. Its energy is not the one asked for, so it is not used. Give this "
+            f"calculation another project_path (or another name), or delete the old jobs if you no longer need them.")
 
 
 def run_lammps_job(project_path, job_name, structure, cores, potential, minimization_options=None,
@@ -51,13 +75,18 @@ def run_lammps_job(project_path, job_name, structure, cores, potential, minimiza
         before the minimization runs, e.g. ["compute pe_atom all pe/atom",
         "dump 2 all custom 100 peratom.out id c_pe_atom"]. This only writes the commands;
         their output files are not read by AuToDPD and are deleted with the job if
-        keep_jobs=False."""
+        keep_jobs=False.
+
+    A finished job of this name is reused instead of calculated again, if it is the same calculation
+    (`check_finished_lammps_job` raises otherwise)."""
     from pyiron_base import Project
 
     from lammpsparser.compatibility.file import lammps_file_interface_function
 
     pr = Project(project_path)
     if reuse_or_clear_existing_job(pr, job_name):
+        check_finished_lammps_job(pr.load(job_name), structure, potential, minimization_options, lmp_command,
+                                  extra_lammps_commands)
         return "finished"
 
     job = pr.wrap_python_function(
@@ -89,6 +118,10 @@ def run_lammps_job(project_path, job_name, structure, cores, potential, minimiza
     job.run()  # no job.server.queue set -- runs modally, in-place, inside the
                # Slurm allocation executorlib already submitted this call into
     return job.status.string
+
+
+# how the runner checks a finished job it reuses itself (node-local jobs moved to the project, see `Stage`)
+run_lammps_job.check_finished_job = check_finished_lammps_job
 
 
 def _last_frame(generic, key):
