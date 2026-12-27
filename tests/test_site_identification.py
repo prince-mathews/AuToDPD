@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from ase.io import read
 
 from autodpd.odyssey.site_identification import identify_defect_sites
 
@@ -12,6 +13,13 @@ KNOWN_INDICES_CASES = [
     ("Ni_S9_-11-4.POSCAR", {66, 37, 104, 74, 64, 90, 99, 78, 58, 85, 41, 25, 1, 39, 45, 14, 7, 27}),
     ("Ni_S5_310.POSCAR", {60, 17, 63, 75, 106, 89, 103, 83, 66, 80}),
 ]
+
+
+def _atoms_near_the_middle_plane(fname, cutoff):
+    """The atoms within `cutoff` of the interface in the middle of these cells (at x = Lx / 2), from the file."""
+    structure = read(DATA_DIR / fname)
+    x = structure.positions[:, 0] % structure.cell[0, 0]
+    return set(np.flatnonzero(np.abs(x - structure.cell[0, 0] / 2) <= cutoff).tolist())
 
 
 def test_identify_defect_sites_matches_known_interface_indices():
@@ -24,6 +32,7 @@ def test_identify_defect_sites_matches_known_interface_indices():
             f"{fname}: interface 0 {sorted(interface0)} does not contain known indices "
             f"{sorted(known_indices)} (planes={[round(p, 3) for p in planes]})"
         )
+        assert interface0 == _atoms_near_the_middle_plane(fname, 5.0), f"{fname}: and no atom farther away"
 
 
 @pytest.mark.parametrize("normal_axis", [0, 1, 2])
@@ -55,6 +64,7 @@ def test_identify_defect_sites_finds_the_interface_along_any_axis(normal_axis):
         f"normal_axis={normal_axis}: interface 0 {sorted(interface0)} does not contain known indices "
         f"{sorted(known_indices)} (planes={[round(p, 3) for p in planes]})"
     )
+    assert interface0 == _atoms_near_the_middle_plane(fname, 5.0)
 
 
 SHEAR_CASES = [
