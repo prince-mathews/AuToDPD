@@ -358,31 +358,29 @@ class DefectPhaseDiagram:
             ``clean_formation_energy`` [eV/Å²]; it replaces the first term.
 
         **Both interfaces decorated** (``e_pure=None``):
-            Both interfaces are identically decorated. ``n_solute``,
-            ``n_total`` and ``e_alloy`` are per interface, i.e. half the
-            supercell's values. Formation energy per interface:
+            Both interfaces are identically decorated. ``n_solute`` counts
+            the solutes at both of them. Formation energy per interface:
 
             .. code-block:: none
 
-                E_f = [E_alloy - (N - n)·μ_host - n·(μ_bulk + Δμ)] / A
+                E_f = [E_alloy - (N - n)·μ_host - n·(μ_bulk + Δμ)] / (2·A)
+
+        In both cases ``e_alloy``, ``n_total`` and ``n_solute`` are those of
+        the whole supercell.
 
         Parameters
         ----------
         label : str
             Human-readable name for the phase (used in legends and labels).
         n_solute : int
-            Number of solute atoms per defect interface. For the one-decorated
-            case this equals the total solute atoms in the supercell; for the
-            both-decorated case this is half the supercell total.
+            Number of solute atoms in the supercell.
         n_total : int
-            Total number of atoms per defect interface. Same per-interface
-            convention as ``n_solute``.
+            Total number of atoms in the supercell.
         e_alloy : float or array-like
             DFT total energy of the decorated supercell [eV]. Supply a scalar
             for a temperature-independent value or an array of length
             ``len(temperatures)`` for temperature-dependent energies (e.g.
-            from free-energy corrections). For the both-decorated case this
-            is half the supercell's energy, like ``n_total``.
+            from free-energy corrections).
         area : float
             Cross-sectional area of one defect interface [Å²] used for energy
             normalisation.
@@ -428,8 +426,8 @@ class DefectPhaseDiagram:
 
         Both interfaces decorated (no pure reference needed):
 
-        >>> dpd.add_phase('Phase III', n_solute=1, n_total=48,
-        ...               e_alloy=-401.7 / 2, area=120.0)
+        >>> dpd.add_phase('Phase III', n_solute=2, n_total=96,
+        ...               e_alloy=-401.7, area=120.0)
         """
         e_alloy = np.atleast_1d(e_alloy)
 
@@ -758,7 +756,8 @@ class DefectPhaseDiagram:
             the lines. Only used with ``plot_intersections=True``.
         solute_excess : bool, optional
             Whether the legend gives each phase's solute excess next to its
-            label: Γ = n_solute / area, in solute atoms per nm² of the defect
+            label: Γ = n_solute / area (n_solute / (2·area) with both
+            interfaces decorated), in solute atoms per nm² of the defect
             interface. Default is ``True``. Only used with ``legend=True``.
 
         Returns
@@ -916,9 +915,10 @@ class DefectPhaseDiagram:
     # ------------------------------------------------------------------
 
     def _with_solute_excess(self, label):
-        """`label` with the phase's solute excess n_solute / area [nm⁻²] (100 Å² per nm²)."""
+        """`label` with the phase's solute excess per decorated interface [nm⁻²] (100 Å² per nm²)."""
         phase = self.phases[self.labels.index(label)]
-        excess = 100.0 * phase['n_solute'] / phase['area']
+        n_decorated = 1 if phase['e_pure'] is not None else 2
+        excess = 100.0 * phase['n_solute'] / (n_decorated * phase['area'])
         return f"{label}, $\\Gamma$ = {excess:.2f} nm$^{{-2}}$"
 
     def _compute_energies(self):
@@ -945,11 +945,10 @@ class DefectPhaseDiagram:
             E_f = \\frac{E_{\\rm alloy}
                          - (N - n)\\mu_{\\rm host}
                          - n(\\mu_{\\rm bulk} + \\Delta\\mu_{\\rm solute})}
-                        {A}
+                        {2A}
 
-        :math:`n` and :math:`A` are per interface in both cases. With both
-        interfaces decorated, :math:`N` and :math:`E_{\\rm alloy}` are too, i.e.
-        half the supercell's.
+        In both cases :math:`E_{\\rm alloy}`, :math:`N` and :math:`n` are those
+        of the whole supercell; :math:`A` is the area of one interface.
 
         Raises
         ------
@@ -1062,7 +1061,7 @@ class DefectPhaseDiagram:
                 given = 2 * area[i] * np.broadcast_to(phase['clean_formation_energy'], (n_temps,))
                 raw[i] += (given - own)[:, np.newaxis]
 
-        # --- Both-decorated case: E_f = [E_alloy - (N-n)·μ_host - n·(...)] / A ---
+        # --- Both-decorated case: E_f = [E_alloy - (N-n)·μ_host - n·(...)] / (2·A) ---
         both_decorated = ~one_decorated
         if both_decorated.any():
             host_term_both = (
@@ -1080,13 +1079,7 @@ class DefectPhaseDiagram:
                 - solute_term_both
             )
 
-        # Normalise: one-decorated → 2·A; both-decorated → A
-        divisor = np.where(
-            one_decorated[:, np.newaxis, np.newaxis],
-            2.0 * area[:, :, np.newaxis],
-                  area[:, :, np.newaxis],
-        )
-        return raw / divisor
+        return raw / (2.0 * area[:, :, np.newaxis])  # two interfaces per supercell
 
     def _calculate_intersection(self, e1, e2):
         """

@@ -671,11 +671,13 @@ def test_formation_energy_of_one_decorated_interface_by_hand():
 
 
 def test_formation_energy_with_both_interfaces_decorated_by_hand():
-    """The same interfaces, each with 2 solutes: 4 in the cell, passed as n_total = N / 2 and the energy per
-    interface, i.e. half the cell. It has to agree with the one-decorated cell of the same interface."""
+    """The same cell with 2 solutes at each interface: 4 in the cell, and twice the energy change. Per interface
+    that is the same as one decorated interface, in energy and in solute excess."""
     dpd = DefectPhaseDiagram('Nb', [-1, 1], -5.0, -10.0, 0)
-    half_cell = (-499.0 + 2 * -10.4) / 2  # clean cell plus what the solutes change at each of the two interfaces
-    dpd.add_phase('both', 2, 50, half_cell, 50.0)
+    dpd.add_phase('both', 4, 100, -499.0 + 2 * -10.4, 50.0)
     dpd.add_phase('one', 2, 100, -509.4, 50.0, e_pure=-499.0)
     for mu, expected in ((0.0, 0.1 / 50), (0.3, -0.5 / 50)):
         assert _formation_energies_at(dpd, mu) == pytest.approx([expected, expected])
+    dpd._compute_energies()
+    for label in ('both', 'one'):
+        assert dpd._with_solute_excess(label).endswith("= 4.00 nm$^{-2}$")
